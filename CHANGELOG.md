@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - Add `Endpoint::client_from_socket`, `Endpoint::server_from_socket`, and
   `quion_udp::UdpSocket::from_std` for bound, unconnected UDP sockets.
