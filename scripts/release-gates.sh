@@ -14,7 +14,7 @@ if [[ "${QUION_RELEASE_EXTENDED:-0}" == "1" ]]; then
   ./scripts/interop/quiche-smoke.sh
   ./scripts/interop/run-matrix.sh
   cargo bench -p quion-proto --bench congestion
-  cargo bench -p quion-proto --bench hot_paths
+  cargo bench -p quion-proto --features rustls-ring --bench hot_paths
   cargo bench -p quion-udp --bench udp --all-features
   cargo bench -p quion --bench compare_quinn
   ./scripts/profile-allocations.sh all

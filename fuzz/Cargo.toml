@@ -96,3 +96,6 @@ name = "protected_sequence"
 path = "fuzz_targets/protected_sequence.rs"
 test = false
 doc = false
+
+[lints]
+workspace = true
