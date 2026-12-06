@@ -3,43 +3,28 @@
     any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
 ))]
 
-use std::{
-    error::Error,
-    fs,
-    path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{error::Error, time::Duration};
 
 use quion::{ClientConfig, Endpoint, ServerConfig, VarInt};
-
-fn write_test_cert_materials() -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let base = std::env::temp_dir().join(format!(
-        "quion-example-custom-runtime-{}-{stamp}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&base)?;
-    let cert_path = base.join("cert.pem");
-    let key_path = base.join("key.pem");
-    fs::write(&cert_path, cert.pem())?;
-    fs::write(&key_path, signing_key.serialize_pem())?;
-    Ok((cert_path, key_path))
-}
 
 fn main() -> Result<(), Box<dyn Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async move {
-        let (cert_path, key_path) = write_test_cert_materials()?;
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone())?;
 
         let client_config = ClientConfig::builder()
-            .with_root_certificates_from_pem_file(&cert_path)?
+            .with_root_certificates(roots)?
             .build();
         let server_config = ServerConfig::builder()
-            .with_single_cert_from_pem_files(&cert_path, &key_path)?
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+            )?
             .build()?;
 
         let client_endpoint = Endpoint::client("127.0.0.1:0".parse()?)?;
@@ -57,7 +42,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let (mut send, _) = connection.open_bi().await?;
                 send.write_all(&payload).await?;
                 send.finish()?;
-                connection.close(VarInt::ZERO, b"done");
                 Ok::<(), Box<dyn Error + Send + Sync>>(())
             })
         };

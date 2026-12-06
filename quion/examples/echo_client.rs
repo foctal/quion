@@ -31,7 +31,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let client_config = ClientConfig::builder()
         .with_root_certificates_from_pem_file(&ca_cert_path)?
         .build();
-    let endpoint = Endpoint::client("127.0.0.1:0".parse()?)?;
+    let bind_addr = if server_addr.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let endpoint = Endpoint::client(bind_addr.parse()?)?;
     endpoint.set_default_client_config(client_config);
 
     let connection = endpoint.connect(server_addr, &server_name)?.await?;

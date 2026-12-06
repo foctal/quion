@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, net::SocketAddr};
+use std::{collections::BTreeSet, net::SocketAddr};
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -30,10 +30,18 @@ impl AddressToken {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RetryTokenKey {
     pub id: u8,
     secret: [u8; 32],
+}
+
+impl std::fmt::Debug for RetryTokenKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RetryTokenKey")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RetryTokenKey {
@@ -63,6 +71,10 @@ impl RetryTokenManager {
             previous: Vec::new(),
             lifetime_ms: duration_millis(lifetime),
         }
+    }
+
+    pub(crate) const fn lifetime_ms(&self) -> u64 {
+        self.lifetime_ms
     }
 
     pub fn with_previous_keys(mut self, previous: Vec<RetryTokenKey>) -> Self {
@@ -123,7 +135,7 @@ impl RetryTokenManager {
         }
         let _key_id = r.get_u8()?;
         let issued_at_ms = r.get_u64()?;
-        if now_ms.saturating_sub(issued_at_ms) > self.lifetime_ms {
+        if now_ms < issued_at_ms || now_ms - issued_at_ms > self.lifetime_ms {
             return Err(invalid_token());
         }
         let dcid_len = usize::from(r.get_u8()?);
@@ -153,16 +165,13 @@ impl RetryTokenManager {
 
 /// Maximum number of distinct token MACs retained for replay detection.
 ///
-/// Time-based eviction alone does not bound peak memory: an attacker spoofing
-/// many source addresses can harvest distinct server-signed tokens and replay
-/// each once within the token lifetime window, so the cache also enforces a
-/// hard entry cap and evicts the oldest entry when full. Bounded at roughly
-/// `DEFAULT_MAX_REPLAY_ENTRIES * (MAC_LEN + overhead)` bytes.
+/// At capacity the cache evicts the oldest entry, even if its token is still valid.
 pub const DEFAULT_MAX_REPLAY_ENTRIES: usize = 1 << 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenReplayCache {
-    seen: BTreeMap<[u8; MAC_LEN], u64>,
+    seen: BTreeSet<[u8; MAC_LEN]>,
+    by_time: BTreeSet<(u64, [u8; MAC_LEN])>,
     max_entries: usize,
 }
 
@@ -175,7 +184,8 @@ impl Default for TokenReplayCache {
 impl TokenReplayCache {
     pub fn with_capacity(max_entries: usize) -> Self {
         Self {
-            seen: BTreeMap::new(),
+            seen: BTreeSet::new(),
+            by_time: BTreeSet::new(),
             max_entries,
         }
     }
@@ -191,30 +201,38 @@ impl TokenReplayCache {
         let Ok(mac) = <[u8; MAC_LEN]>::try_from(mac) else {
             return false;
         };
-        if self.seen.contains_key(&mac) {
+        if self.seen.contains(&mac) {
             return false;
         }
-        // Enforce the hard cap before inserting. Evicting the oldest entry
-        // trades a small, single replay opportunity for that token against
-        // bounded memory under a token-harvesting flood (RFC 9000 §8.1.4).
-        while self.seen.len() >= self.max_entries {
-            let Some(oldest) = self
-                .seen
-                .iter()
-                .min_by_key(|(_, seen_at)| **seen_at)
-                .map(|(mac, _)| *mac)
-            else {
-                break;
-            };
-            self.seen.remove(&oldest);
+        if self.seen.len() == self.max_entries {
+            self.remove_oldest();
         }
-        self.seen.insert(mac, now_ms);
+        self.seen.insert(mac);
+        self.by_time.insert((now_ms, mac));
         true
     }
 
     pub fn retain(&mut self, now_ms: u64, lifetime_ms: u64) {
-        self.seen
-            .retain(|_, seen_at| now_ms.saturating_sub(*seen_at) <= lifetime_ms);
+        while self
+            .by_time
+            .first()
+            .is_some_and(|(seen_at, _)| now_ms.saturating_sub(*seen_at) > lifetime_ms)
+        {
+            self.remove_oldest();
+        }
+    }
+
+    pub(crate) fn set_capacity(&mut self, capacity: usize) {
+        self.max_entries = capacity;
+        while self.seen.len() > capacity {
+            self.remove_oldest();
+        }
+    }
+
+    fn remove_oldest(&mut self) {
+        if let Some((_, mac)) = self.by_time.pop_first() {
+            self.seen.remove(&mac);
+        }
     }
 
     /// Number of token MACs currently retained.
@@ -250,6 +268,12 @@ fn invalid_token() -> CodecError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_key_debug_omits_secret_material() {
+        let key = RetryTokenKey::new(7, [42; 32]);
+        assert_eq!(format!("{key:?}"), "RetryTokenKey { id: 7, .. }");
+    }
 
     #[test]
     fn retry_token_roundtrips_and_binds_remote_address() {

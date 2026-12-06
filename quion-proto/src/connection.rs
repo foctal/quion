@@ -2484,6 +2484,8 @@ impl Connection {
             .partition(|packet| Some(packet.packet_number) == probe_packet);
         for probe in probe_losses {
             self.mtud.on_probe_lost(probe.packet_number);
+            // A lost MTU probe leaves flight without signaling congestion.
+            self.congestion.discard_bytes_in_flight(probe.bytes);
             self.stats.mtu_probes_lost = self.stats.mtu_probes_lost.saturating_add(1);
             self.stats.packets_lost = self.stats.packets_lost.saturating_add(1);
             self.qlog_events.push(QlogEvent::PacketLost {
@@ -2611,7 +2613,7 @@ impl Connection {
             if plaintext.is_empty() {
                 break;
             }
-            session.read_tls(&plaintext)?;
+            session.read_tls_at(level, &plaintext)?;
             effects
                 .connection_events
                 .push(ConnectionEvent::CryptoDataReceived(CryptoData {
@@ -6056,6 +6058,44 @@ mod tests {
         assert_eq!(connection.current_mtu(), probe_size);
         assert_eq!(connection.stats().current_mtu, probe_size);
         assert_eq!(connection.stats().mtu_probes_sent, 1);
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[test]
+    fn lost_mtu_probe_releases_flight_bytes_without_reducing_cwnd() {
+        use crate::{
+            crypto::{packet::FramePacketBuilder, rustls::tests::one_rtt_test_keys},
+            mtud::MtuDiscoveryConfig,
+        };
+
+        let now = Instant::now();
+        let mut conn = Connection::new();
+        conn.configure_mtu_discovery(1_200, Some(MtuDiscoveryConfig::default()));
+        let cwnd = conn.stats().congestion_window;
+        let (keys, _) = one_rtt_test_keys();
+        let mut builder =
+            FramePacketBuilder::new(crate::cid::ConnectionId::from_slice(b"peer-cid").unwrap());
+        let probe = conn
+            .poll_protected_one_rtt_transmit(&mut builder, &keys, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(conn.stats().bytes_in_flight, probe.contents.len() as u64);
+
+        // ACK a later, non-ack-eliciting packet to trigger packet-threshold
+        // loss without crediting any acknowledged bytes to the controller.
+        conn.record_sent_packet(EncryptionLevel::OneRtt, 3, 32, false, now);
+        let ack = Frame::Ack {
+            largest: VarInt::from_u32(3),
+            delay: VarInt::ZERO,
+            first_range: VarInt::ZERO,
+            ranges: Default::default(),
+            ecn: None,
+        };
+        conn.handle_ack_frame(EncryptionLevel::OneRtt, &ack, now);
+
+        assert_eq!(conn.stats().mtu_probes_lost, 1);
+        assert_eq!(conn.stats().bytes_in_flight, 0);
+        assert_eq!(conn.stats().congestion_window, cwnd);
     }
 
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]

@@ -7,8 +7,8 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    task::{Context, Poll, Waker},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    task::{Context, Poll},
+    time::Duration,
 };
 
 #[cfg(all(
@@ -23,17 +23,24 @@ use std::sync::atomic::AtomicBool;
 ))]
 use tokio::sync::Notify;
 
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 use hmac::{Hmac, Mac};
 use quion_udp::UdpSocket;
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 use sha2::Sha256;
 use slab::Slab;
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 use smallvec::SmallVec;
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(all(
     feature = "runtime-tokio",
     any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
 ))]
 use tracing::Instrument;
-use tracing::{debug, trace, trace_span};
+use tracing::trace_span;
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+use tracing::{debug, trace};
 
 use crate::{
     QlogHandler,
@@ -62,6 +69,7 @@ pub struct Endpoint {
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     default_server_config: Arc<Mutex<Option<Arc<rustls::ServerConfig>>>>,
     server_qlog_handler: Option<QlogHandler>,
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     server_max_buffered_qlog_events: usize,
     transport_config: quion_proto::config::TransportConfig,
     server_connection_limits: ServerConnectionLimits,
@@ -70,6 +78,7 @@ pub struct Endpoint {
     routed_datagram_memory_budget: Arc<RoutedDatagramMemoryBudget>,
     routed_datagram_buffer_pool: Arc<Mutex<RoutedDatagramPool>>,
     connection_id_generator: Arc<Mutex<Arc<ConnectionIdGenerator>>>,
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     stateless_reset_key: [u8; 32],
     state: Arc<Mutex<EndpointState>>,
     stats: Arc<AtomicEndpointStats>,
@@ -115,13 +124,19 @@ impl AtomicEndpointStats {
     }
 }
 
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 const MAX_UDP_RECV_BUFFER_SIZE: usize = 65_535;
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 const MAX_CONSECUTIVE_RUNTIME_PROGRESS: usize = 8;
 /// Keep coalesced handshake datagrams within QUIC's required minimum UDP
 /// payload size until per-path MTU discovery is available.
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 const MAX_CRYPTO_DATAGRAM_SIZE: usize = 1_200;
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 const MAX_ROUTED_DATAGRAM_QUEUE_LEN: usize = 2048;
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 const MAX_ROUTED_DATAGRAM_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 const ONE_RTT_KEY_UPDATE_PACKET_THRESHOLD: u64 = u64::MAX;
 const RETRY_TOKEN_LIFETIME: Duration = Duration::from_secs(30);
 #[cfg(all(
@@ -134,9 +149,11 @@ const RUNTIME_IDLE_POLL_FALLBACK: Duration = Duration::from_millis(1);
     any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
 ))]
 const RUNTIME_DRIVER_STOP_GRACE: Duration = Duration::from_millis(100);
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 const DEFAULT_RUNTIME_DRIVER_WORK_PER_TICK: usize = 32;
 // Owning a decrypted packet avoids payload copies, but constructing the shared
 // owner costs more than recycling a small ACK/control packet in place.
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 const MIN_OWNED_CLIENT_PACKET_BYTES: usize = 256;
 #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 const MAX_ENDPOINT_RECV_BATCH: usize = 32;
@@ -465,26 +482,34 @@ fn pending_handshake_memory_reservation_bytes(
 
 #[derive(Debug, Clone, Copy)]
 struct ServerConnectionLimits {
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     max_connections: usize,
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     max_pending_handshakes: usize,
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     max_established_connections: usize,
     max_endpoint_memory_bytes: usize,
     max_endpoint_routed_datagram_bytes: usize,
     max_retry_replay_entries: usize,
     retry_enabled: bool,
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     max_runtime_driver_work_per_tick: usize,
 }
 
 impl ServerConnectionLimits {
     const fn from_transport(config: &crate::config::TransportConfig) -> Self {
         Self {
+            #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             max_connections: config.max_connections(),
+            #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             max_pending_handshakes: config.max_pending_handshakes(),
+            #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             max_established_connections: config.max_established_connections(),
             max_endpoint_memory_bytes: config.max_endpoint_memory_bytes(),
             max_endpoint_routed_datagram_bytes: config.max_endpoint_routed_datagram_bytes(),
             max_retry_replay_entries: config.max_retry_replay_entries(),
             retry_enabled: config.retry_enabled(),
+            #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             max_runtime_driver_work_per_tick: config.max_runtime_driver_work_per_tick(),
         }
     }
@@ -555,13 +580,26 @@ impl Endpoint {
         config: crate::config::EndpointConfig,
         bind_addr: SocketAddr,
     ) -> Result<Self, crate::EndpointError> {
+        let socket = std::net::UdpSocket::bind(bind_addr)
+            .map_err(|error| crate::EndpointError::Bind { kind: error.kind() })?;
+        Self::client_from_socket(config, socket)
+    }
+
+    /// Creates a client endpoint on a bound, unconnected UDP socket.
+    /// Stop other readers before handing off the socket, then call
+    /// [`Self::set_default_client_config`] before connecting.
+    pub fn client_from_socket(
+        config: crate::config::EndpointConfig,
+        socket: std::net::UdpSocket,
+    ) -> Result<Self, crate::EndpointError> {
         let transport = config.transport;
         Self::new(
-            bind_addr,
+            socket,
             transport.clone().into_proto(),
             ServerConnectionLimits::from_transport(&transport),
             transport.max_tracked_endpoint_paths(),
             None,
+            #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             crate::qlog::DEFAULT_MAX_BUFFERED_QLOG_EVENTS,
             #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             None,
@@ -573,7 +611,20 @@ impl Endpoint {
         server_config: ServerConfig,
         bind_addr: SocketAddr,
     ) -> Result<Self, crate::EndpointError> {
+        let socket = std::net::UdpSocket::bind(bind_addr)
+            .map_err(|error| crate::EndpointError::Bind { kind: error.kind() })?;
+        Self::server_from_socket(server_config, socket)
+    }
+
+    /// Creates a server endpoint on a bound, unconnected UDP socket.
+    /// Stop other readers before handing off the socket. Start the UDP driver
+    /// as for [`Self::server`].
+    pub fn server_from_socket(
+        server_config: ServerConfig,
+        socket: std::net::UdpSocket,
+    ) -> Result<Self, crate::EndpointError> {
         let server_qlog_handler = server_config.transport.qlog_handler();
+        #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
         let server_max_buffered_qlog_events = server_config.transport.max_buffered_qlog_events();
         let server_connection_limits =
             ServerConnectionLimits::from_transport(&server_config.transport);
@@ -581,11 +632,12 @@ impl Endpoint {
         #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
         let rustls = server_config.rustls.clone();
         Self::new(
-            bind_addr,
+            socket,
             server_config.transport.clone().into_proto(),
             server_connection_limits,
             max_tracked_endpoint_paths,
             server_qlog_handler,
+            #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             server_max_buffered_qlog_events,
             #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             rustls,
@@ -593,16 +645,17 @@ impl Endpoint {
     }
 
     fn new(
-        bind_addr: SocketAddr,
+        socket: std::net::UdpSocket,
         transport_config: quion_proto::config::TransportConfig,
         server_connection_limits: ServerConnectionLimits,
         max_tracked_endpoint_paths: usize,
         server_qlog_handler: Option<QlogHandler>,
+        #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
         server_max_buffered_qlog_events: usize,
         #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
         default_server_config: Option<Arc<rustls::ServerConfig>>,
     ) -> Result<Self, crate::EndpointError> {
-        let socket = UdpSocket::bind(bind_addr).map_err(|error| {
+        let socket = UdpSocket::from_std(socket).map_err(|error| {
             let quion_udp::UdpError::Io(error) = error;
             crate::EndpointError::Bind { kind: error.kind() }
         })?;
@@ -626,6 +679,7 @@ impl Endpoint {
             let quion_udp::UdpError::Io(error) = error;
             crate::EndpointError::LocalAddress { kind: error.kind() }
         })?;
+        #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
         let stateless_reset_key = rand::random();
         let endpoint_memory_budget = Arc::new(EndpointMemoryBudget::new(
             server_connection_limits.max_endpoint_memory_bytes,
@@ -650,6 +704,7 @@ impl Endpoint {
             #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             default_server_config: Arc::new(Mutex::new(default_server_config)),
             server_qlog_handler,
+            #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             server_max_buffered_qlog_events,
             transport_config,
             server_connection_limits,
@@ -661,6 +716,7 @@ impl Endpoint {
             )),
             routed_datagram_buffer_pool: Arc::new(Mutex::new(RoutedDatagramPool::default())),
             connection_id_generator: Arc::new(Mutex::new(Arc::new(default_connection_id))),
+            #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             stateless_reset_key,
             state: Arc::new(Mutex::new(state)),
             stats: Arc::new(AtomicEndpointStats::default()),
@@ -801,8 +857,6 @@ impl Endpoint {
         )]
         let mut connecting = Connecting::new(
             connection.clone(),
-            self.local_addr,
-            server_addr,
             original_dst_cid.clone(),
             original_src_cid.clone(),
             initial_version,
@@ -826,6 +880,7 @@ impl Endpoint {
     /// Waits for the next established inbound connection.
     pub fn accept(&self) -> Accept {
         Accept {
+            listener: None,
             state: self.state.clone(),
         }
     }
@@ -857,9 +912,7 @@ impl Endpoint {
             state.server_initial.clear();
             state.client_crypto.clear();
             let connect_handles = std::mem::take(&mut state.connecting_drivers);
-            if let Some(waker) = state.accept_waker.take() {
-                waker.wake();
-            }
+            state.accept_event.notify(usize::MAX);
             self.increment_closed_connections(closed_connections);
             connect_handles
         };
@@ -885,9 +938,7 @@ impl Endpoint {
                 state.server_initial.clear();
                 state.client_crypto.clear();
             }
-            if let Some(waker) = state.accept_waker.take() {
-                waker.wake();
-            }
+            state.accept_event.notify(usize::MAX);
             self.increment_closed_connections(closed_connections);
         }
 
@@ -946,9 +997,7 @@ impl Endpoint {
             state.endpoint_one_rtt_drivers.clear();
             let connect_handles = std::mem::take(&mut state.connecting_drivers);
             let handles = std::mem::take(&mut state.protected_one_rtt_drivers);
-            if let Some(waker) = state.accept_waker.take() {
-                waker.wake();
-            }
+            state.accept_event.notify(usize::MAX);
             self.increment_closed_connections(closed_connections);
             (handles, connect_handles)
         };
@@ -991,9 +1040,7 @@ impl Endpoint {
                 state.client_crypto.clear();
                 state.endpoint_one_rtt_drivers.clear();
             }
-            if let Some(waker) = state.accept_waker.take() {
-                waker.wake();
-            }
+            state.accept_event.notify(usize::MAX);
             self.increment_closed_connections(closed_connections);
         }
 
@@ -1162,9 +1209,7 @@ impl Endpoint {
                     );
                 }
                 state.incoming.push_back(Incoming::new(connection));
-                if let Some(waker) = state.accept_waker.take() {
-                    waker.wake();
-                }
+                state.accept_event.notify(usize::MAX);
                 self.increment_accepted_connections(1);
                 progress.incoming_connections = 1;
             }
@@ -2303,7 +2348,12 @@ impl Endpoint {
             quion_proto::packet::Header::Long(header)
                 if header.ty == quion_proto::packet::PacketType::Retry =>
             {
-                connecting.handle_retry_packet(packet)?;
+                if !connecting.handle_retry_packet(packet)? {
+                    return Ok(EndpointConnectReceiveProgress {
+                        dropped_packets: 1,
+                        ..EndpointConnectReceiveProgress::default()
+                    });
+                }
                 self.publish_endpoint_qlog(crate::QlogEvent::EndpointStateUpdated {
                     state: "retry_received",
                     packet_type: "retry",
@@ -2316,11 +2366,6 @@ impl Endpoint {
             quion_proto::packet::Header::Long(header)
                 if header.ty == quion_proto::packet::PacketType::Initial =>
             {
-                connecting
-                    .state
-                    .as_mut()
-                    .ok_or(ConnectionError::LocallyClosed)?
-                    .observe_server_initial_source_cid(&header.src_cid)?;
                 let (mut initial_crypto, response_packets) =
                     connecting.handle_initial_crypto_packet_inner(packet)?;
                 if initial_crypto.dropped_packets == 0 {
@@ -2415,9 +2460,15 @@ impl Endpoint {
                         .state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state
+                    if !state
                         .client_crypto_mut(route_cid)?
-                        .handle_retry_packet(packet)?;
+                        .handle_retry_packet(packet)?
+                    {
+                        return Ok(EndpointConnectReceiveProgress {
+                            dropped_packets: 1,
+                            ..EndpointConnectReceiveProgress::default()
+                        });
+                    }
                 }
                 self.publish_endpoint_qlog(crate::QlogEvent::EndpointStateUpdated {
                     state: "retry_received",
@@ -2437,7 +2488,6 @@ impl Endpoint {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     let client = state.client_crypto_mut(route_cid)?;
-                    client.observe_server_initial_source_cid(&header.src_cid)?;
                     let (mut initial_crypto, response_packets) =
                         client.handle_initial_crypto_packet_inner(packet)?;
                     if initial_crypto.dropped_packets == 0 {
@@ -2619,6 +2669,22 @@ impl Endpoint {
             return Ok(ServerDatagramDisposition::Route(connection));
         }
 
+        // A fragmented ClientHello can carry the same Retry token in several
+        // Initials. Admit the connection once and route subsequent fragments.
+        if header.ty == quion_proto::packet::PacketType::Initial
+            && let std::collections::btree_map::Entry::Occupied(entry) =
+                state.server_initial.entry(header.dst_cid.clone())
+        {
+            let pending = entry.get();
+            if header.version != quion_proto::packet::QUIC_VERSION_1
+                || pending.remote_addr != meta.remote
+                || pending.peer_initial_source_cid != header.src_cid
+            {
+                return Ok(ServerDatagramDisposition::Drop);
+            }
+            return Ok(ServerDatagramDisposition::Initial(entry.remove()));
+        }
+
         if header.ty == quion_proto::packet::PacketType::Initial
             && state
                 .server_connection_capacity_reached(self.server_connection_limits, &header.dst_cid)
@@ -2630,11 +2696,20 @@ impl Endpoint {
 
         match header.ty {
             quion_proto::packet::PacketType::Initial => {
-                match state
-                    .proto_endpoint
-                    .admit_initial_on_recorded_path(meta.remote, &header, unix_time_ms())
-                    .map_err(|error| ConnectionError::TransportError(error.transport_code()))?
-                {
+                let admission = match state.proto_endpoint.admit_initial_on_recorded_path(
+                    meta.remote,
+                    &header,
+                    unix_time_ms(),
+                ) {
+                    Ok(admission) => admission,
+                    Err(quion_proto::CodecError::Transport(
+                        quion_proto::transport_error::TransportErrorCode::InvalidToken,
+                    )) => return Ok(ServerDatagramDisposition::Drop),
+                    Err(error) => {
+                        return Err(ConnectionError::TransportError(error.transport_code()));
+                    }
+                };
+                match admission {
                     quion_proto::endpoint::Admission::ExistingConnection { connection } => {
                         Ok(state.connections.get(connection).cloned().map_or(
                             ServerDatagramDisposition::Drop,
@@ -2642,35 +2717,29 @@ impl Endpoint {
                         ))
                     }
                     quion_proto::endpoint::Admission::NewConnection { original_dcid, .. } => {
-                        let server_initial =
-                            if let Some(existing) = state.server_initial.remove(&header.dst_cid) {
-                                existing
-                            } else {
-                                let Some(reservation) = self.endpoint_memory_budget.try_reserve(
-                                    pending_handshake_memory_reservation_bytes(transport_config),
-                                ) else {
-                                    self.increment_rejected_connections(1);
-                                    return Ok(ServerDatagramDisposition::Drop);
-                                };
-                                let mut connection = ServerInitialConnection::new(
-                                    config,
-                                    transport_config,
-                                    ServerInitialQlog::new(
-                                        self.server_qlog_handler.clone(),
-                                        self.server_max_buffered_qlog_events,
-                                    ),
-                                    packet,
-                                    Some(&original_dcid),
-                                    meta.remote,
-                                    Some(derive_stateless_reset_token(
-                                        &self.stateless_reset_key,
-                                        &header.dst_cid,
-                                    )),
-                                )?;
-                                connection.attach_endpoint_memory_reservation(reservation);
-                                connection
-                            };
-                        Ok(ServerDatagramDisposition::Initial(server_initial))
+                        let Some(reservation) = self.endpoint_memory_budget.try_reserve(
+                            pending_handshake_memory_reservation_bytes(transport_config),
+                        ) else {
+                            self.increment_rejected_connections(1);
+                            return Ok(ServerDatagramDisposition::Drop);
+                        };
+                        let mut connection = ServerInitialConnection::new(
+                            config,
+                            transport_config,
+                            ServerInitialQlog::new(
+                                self.server_qlog_handler.clone(),
+                                self.server_max_buffered_qlog_events,
+                            ),
+                            packet,
+                            Some(&original_dcid),
+                            meta.remote,
+                            Some(derive_stateless_reset_token(
+                                &self.stateless_reset_key,
+                                &header.dst_cid,
+                            )),
+                        )?;
+                        connection.attach_endpoint_memory_reservation(reservation);
+                        Ok(ServerDatagramDisposition::Initial(connection))
                     }
                     quion_proto::endpoint::Admission::RetryRequired { packet } => {
                         Ok(ServerDatagramDisposition::Retry(packet))
@@ -2817,9 +2886,7 @@ impl Endpoint {
                 route_cid_len,
             );
             state.incoming.push_back(Incoming::new(connection));
-            if let Some(waker) = state.accept_waker.take() {
-                waker.wake();
-            }
+            state.accept_event.notify(usize::MAX);
             self.increment_accepted_connections(1);
             progress.established_connections = 1;
         }
@@ -2952,9 +3019,7 @@ impl Endpoint {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.incoming.push_back(incoming);
-        if let Some(waker) = state.accept_waker.take() {
-            waker.wake();
-        }
+        state.accept_event.notify(usize::MAX);
         self.increment_accepted_connections(1);
     }
 
@@ -3176,9 +3241,7 @@ impl Endpoint {
                 route_cid_len,
             );
             state.incoming.push_back(Incoming::new(connection.clone()));
-            if let Some(waker) = state.accept_waker.take() {
-                waker.wake();
-            }
+            state.accept_event.notify(usize::MAX);
             self.increment_accepted_connections(1);
             progress.established_connections = 1;
             if let Some(driver) = server_initial.take_protected_one_rtt_driver() {
@@ -3271,6 +3334,7 @@ impl Endpoint {
             .unwrap_or(crate::qlog::DEFAULT_MAX_BUFFERED_QLOG_EVENTS)
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn client_runtime_driver_work_limit(&self) -> usize {
         self.default_client_config
             .lock()
@@ -3283,6 +3347,7 @@ impl Endpoint {
             .max(1)
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn client_runtime_driver_receive_limits(&self) -> (usize, usize) {
         if let Ok(slot) = self.default_client_config.lock()
             && let Some(config) = slot.as_ref()
@@ -3337,6 +3402,7 @@ impl Endpoint {
         Ok(connection_id)
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn advertise_additional_active_connection_id(
         &self,
         state: &mut EndpointState,
@@ -3381,6 +3447,7 @@ impl Endpoint {
         Ok(())
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn retire_connection_routes(&self, connection: &Connection) {
         let retired = connection.drain_retired_local_connection_ids();
         if retired.is_empty() {
@@ -3414,6 +3481,7 @@ impl Endpoint {
         }
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn reserve_server_send_budget(&self, remote: SocketAddr, bytes: usize) -> bool {
         let mut state = self
             .state
@@ -3422,6 +3490,7 @@ impl Endpoint {
         state.proto_endpoint.can_send_to(remote, bytes as u64)
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn record_server_datagram_received(&self, remote: SocketAddr, bytes: usize) {
         let mut state = self
             .state
@@ -3433,6 +3502,7 @@ impl Endpoint {
             .record_received(bytes as u64);
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn validate_server_path(&self, remote: SocketAddr) {
         let mut state = self
             .state
@@ -3441,6 +3511,7 @@ impl Endpoint {
         state.proto_endpoint.path(remote).validate();
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn refund_server_send_budget(&self, remote: SocketAddr, bytes: usize) {
         let mut state = self
             .state
@@ -3449,6 +3520,7 @@ impl Endpoint {
         state.proto_endpoint.refund_send_to(remote, bytes as u64);
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn send_server_budgeted(
         &self,
         transmit: &quion_udp::Transmit,
@@ -3464,6 +3536,7 @@ impl Endpoint {
         Ok(true)
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn enqueue_connection_routed_datagram(
         &self,
         connection: &Connection,
@@ -3484,6 +3557,7 @@ impl Endpoint {
         )
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn enqueue_owned_connection_routed_datagram(
         &self,
         connection: &Connection,
@@ -3543,16 +3617,19 @@ impl Endpoint {
             .fetch_add(count, Ordering::Relaxed);
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn increment_packets_received(&self, count: u64) {
         self.stats
             .packets_received
             .fetch_add(count, Ordering::Relaxed);
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn increment_packets_sent(&self, count: u64) {
         self.stats.packets_sent.fetch_add(count, Ordering::Relaxed);
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn increment_dropped_packets(&self, count: u64) {
         self.stats
             .dropped_packets
@@ -4819,7 +4896,7 @@ impl Endpoint {
 #[derive(Debug, Default)]
 struct EndpointState {
     incoming: VecDeque<Incoming>,
-    accept_waker: Option<Waker>,
+    accept_event: event_listener::Event,
     closed: bool,
     aborted: bool,
     proto_endpoint: quion_proto::endpoint::Endpoint,
@@ -4905,11 +4982,13 @@ struct EndpointConnectionRoute {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 struct RuntimeWorkLimiter {
     max_work_per_tick: usize,
     work_this_tick: usize,
 }
 
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 impl RuntimeWorkLimiter {
     fn new(max_work_per_tick: usize) -> Self {
         Self {
@@ -4993,6 +5072,7 @@ impl EndpointState {
         self.connection_id_memory.accounted_bytes()
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn route_growth_upper_bound(&self, cid: &quion_proto::cid::ConnectionId) -> usize {
         if self.routes.contains_key(cid) {
             return 0;
@@ -5009,6 +5089,7 @@ impl EndpointState {
             })
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn reset_token_growth_upper_bound(&self, cid: &quion_proto::cid::ConnectionId) -> usize {
         if self.reset_tokens.contains_key(cid) {
             return 0;
@@ -5029,6 +5110,7 @@ impl EndpointState {
         self.reconcile_connection_id_memory();
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn register_connection(
         &mut self,
         dst_cid: quion_proto::cid::ConnectionId,
@@ -5046,6 +5128,7 @@ impl EndpointState {
         Ok(id)
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn register_connection_route(
         &mut self,
         cid: quion_proto::cid::ConnectionId,
@@ -5079,6 +5162,7 @@ impl EndpointState {
         }
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn register_reset_token(
         &mut self,
         cid: quion_proto::cid::ConnectionId,
@@ -5137,6 +5221,7 @@ impl EndpointState {
         true
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn retire_active_connection_route(&mut self, cid: &quion_proto::cid::ConnectionId) -> bool {
         let Some(route) = self.routes.get(cid) else {
             return false;
@@ -5164,6 +5249,7 @@ impl EndpointState {
             .cloned()
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn connection_matching_stateless_reset(&self, packet: &[u8]) -> Option<Connection> {
         self.connections
             .iter()
@@ -5191,6 +5277,7 @@ impl EndpointState {
         self.reconcile_connection_id_memory();
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn remove_connection_route(&mut self, cid: &quion_proto::cid::ConnectionId) {
         self.routes.remove(cid);
         self.proto_endpoint.remove_route(cid);
@@ -5215,6 +5302,7 @@ impl EndpointState {
         closed.len()
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn server_connection_capacity_reached(
         &self,
         limits: ServerConnectionLimits,
@@ -5376,6 +5464,7 @@ impl EndpointState {
 
 /// Future returned by [`Endpoint::accept`].
 pub struct Accept {
+    listener: Option<event_listener::EventListener>,
     state: Arc<Mutex<EndpointState>>,
 }
 
@@ -5391,6 +5480,7 @@ pub(crate) struct EndpointAcceptProgress {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 pub(crate) struct EndpointConnectProgress {
     pub initial_packets_sent: usize,
 }
@@ -6503,10 +6593,16 @@ impl ServerInitialConnection {
         opened: quion_proto::crypto::packet::OpenedCryptoPacket,
     ) -> Result<(ServerInitialCryptoProgress, Vec<CryptoFlightPacket>), ConnectionError> {
         self.authenticated_packet_received = true;
-        let effects = self
+        let level = opened.level;
+        let effects = match self
             .proto
             .handle_opened_crypto_packet(&mut self.session, opened)
-            .map_err(|error| ConnectionError::TransportError(error.transport_code()))?;
+        {
+            Ok(effects) => effects,
+            Err(error) => {
+                return self.close_authenticated_crypto_error(level, error.transport_code());
+            }
+        };
         let crypto_frames_received = effects
             .connection_events
             .iter()
@@ -6569,24 +6665,28 @@ impl Future for Accept {
     type Output = Option<Incoming>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(incoming) = state.incoming.pop_front() {
-            return Poll::Ready(Some(incoming));
-        }
-        if state.closed {
-            return Poll::Ready(None);
-        }
-        if !state
-            .accept_waker
-            .as_ref()
-            .is_some_and(|registered| registered.will_wake(cx.waker()))
-        {
-            state.accept_waker = Some(cx.waker().clone());
-        }
-        Poll::Pending
+        let this = self.get_mut();
+        crate::connection::poll_wait(
+            &mut this.listener,
+            cx,
+            || {
+                this.state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .accept_event
+                    .listen()
+            },
+            || {
+                let mut state = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(incoming) = state.incoming.pop_front() {
+                    Poll::Ready(Some(incoming))
+                } else if state.closed {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Pending
+                }
+            },
+        )
     }
 }
 
@@ -6656,7 +6756,9 @@ impl ProtectedOneRttUdpDriver {
             return;
         }
         let segment_size = pending.transmit.contents.len();
-        while pending.packet_count < MAX_GSO_SEGMENTS {
+        // A UDP_SEGMENT send must fit in a single kernel UDP payload.
+        let segment_limit = MAX_GSO_SEGMENTS.min(65_507 / segment_size);
+        while pending.packet_count < segment_limit {
             let Some(next) = self.pending_transmits.front() else {
                 break;
             };
@@ -6859,6 +6961,7 @@ struct PendingOneRttTransmit {
     packet_count: usize,
 }
 
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 fn transmit_segment_count(transmit: &quion_udp::Transmit) -> usize {
     transmit
         .segment_size
@@ -6869,6 +6972,7 @@ fn transmit_segment_count(transmit: &quion_udp::Transmit) -> usize {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 pub(crate) struct EndpointDriverProgress {
     pub sent_packets: usize,
     pub received_packets: usize,
@@ -7056,17 +7160,26 @@ impl Drop for ConnectCompletion {
 #[derive(Debug)]
 struct ClientCryptoConnection {
     connection: Connection,
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     local_addr: SocketAddr,
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     server_addr: SocketAddr,
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     original_initial_dst_cid: quion_proto::cid::ConnectionId,
     original_dst_cid: quion_proto::cid::ConnectionId,
     original_src_cid: quion_proto::cid::ConnectionId,
     attempted_version: u32,
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     initial_token: Vec<u8>,
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     retry_source_cid: Option<quion_proto::cid::ConnectionId>,
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     peer_initial_source_cid: Option<quion_proto::cid::ConnectionId>,
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     initial_transmitted: bool,
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     initial_send_offset: usize,
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     last_initial_send_start: usize,
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     initial_builder: quion_proto::crypto::packet::CryptoPacketBuilder,
@@ -7084,7 +7197,9 @@ struct ClientCryptoConnection {
     initial_discarded: bool,
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     handshake_runtime_prepared: bool,
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     largest_initial_received: Option<u64>,
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     largest_handshake_received: Option<u64>,
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     largest_one_rtt_received: Option<u64>,
@@ -7100,14 +7215,19 @@ struct ClientCryptoConnection {
     #[cfg(feature = "zero-rtt")]
     pending_zero_rtt_transmit: Option<quion_udp::Transmit>,
     routed_datagrams: VecDeque<RoutedDatagram>,
+    #[cfg_attr(
+        not(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")),
+        allow(
+            dead_code,
+            reason = "holds the handshake memory reservation until drop"
+        )
+    )]
     endpoint_memory_reservation: Option<EndpointMemoryReservation>,
 }
 
 impl Connecting {
     fn new(
         connection: Connection,
-        local_addr: SocketAddr,
-        server_addr: SocketAddr,
         original_dst_cid: quion_proto::cid::ConnectionId,
         original_src_cid: quion_proto::cid::ConnectionId,
         attempted_version: u32,
@@ -7116,8 +7236,6 @@ impl Connecting {
         Self {
             state: Some(Box::new(ClientCryptoConnection::new(
                 connection.clone(),
-                local_addr,
-                server_addr,
                 original_dst_cid,
                 original_src_cid,
                 attempted_version,
@@ -7238,7 +7356,7 @@ impl Connecting {
             .is_some_and(|state| state.initial_transmitted)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")))]
     fn server_addr(&self) -> Option<SocketAddr> {
         self.state.as_ref().map(|state| state.server_addr)
     }
@@ -7267,7 +7385,7 @@ impl Connecting {
             .and_then(|state| state.peer_transport_parameters.as_ref())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")))]
     pub(crate) fn set_initial_token(&mut self, token: impl Into<Vec<u8>>) {
         if let Some(state) = self.state.as_mut() {
             state.set_initial_token(token);
@@ -7275,7 +7393,7 @@ impl Connecting {
     }
 
     #[cfg(test)]
-    pub(crate) fn handle_retry_packet(&mut self, packet: &[u8]) -> Result<(), ConnectionError> {
+    pub(crate) fn handle_retry_packet(&mut self, packet: &[u8]) -> Result<bool, ConnectionError> {
         self.state
             .as_mut()
             .ok_or(ConnectionError::LocallyClosed)?
@@ -7499,8 +7617,6 @@ impl ClientCryptoConnection {
 
     fn new(
         connection: Connection,
-        local_addr: SocketAddr,
-        server_addr: SocketAddr,
         original_dst_cid: quion_proto::cid::ConnectionId,
         original_src_cid: quion_proto::cid::ConnectionId,
         attempted_version: u32,
@@ -7516,18 +7632,27 @@ impl ClientCryptoConnection {
             builder
         };
         Self {
+            #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+            local_addr: connection.local_address(),
+            #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+            server_addr: connection.remote_address(),
             connection,
-            local_addr,
-            server_addr,
+            #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             original_initial_dst_cid: original_dst_cid.clone(),
             original_dst_cid: original_dst_cid.clone(),
             original_src_cid: original_src_cid.clone(),
             attempted_version,
+            #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             initial_token: Vec::new(),
+            #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             retry_source_cid: None,
+            #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             peer_initial_source_cid: None,
+            #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             initial_transmitted: false,
+            #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             initial_send_offset: 0,
+            #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             last_initial_send_start: 0,
             #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             initial_builder,
@@ -7545,7 +7670,9 @@ impl ClientCryptoConnection {
             initial_discarded: false,
             #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             handshake_runtime_prepared: false,
+            #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             largest_initial_received: None,
+            #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             largest_handshake_received: None,
             #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             largest_one_rtt_received: None,
@@ -7564,6 +7691,7 @@ impl ClientCryptoConnection {
         }
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn route_cid(&self) -> quion_proto::cid::ConnectionId {
         self.original_src_cid.clone()
     }
@@ -7581,6 +7709,7 @@ impl ClientCryptoConnection {
         self.enqueue_routed_datagram_inner(RoutedDatagram::new(meta, contents));
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn enqueue_routed_datagram_with_budget(
         &mut self,
         meta: quion_udp::RecvMeta,
@@ -7594,6 +7723,7 @@ impl ClientCryptoConnection {
         true
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn enqueue_owned_routed_datagram_with_budget(
         &mut self,
         meta: quion_udp::RecvMeta,
@@ -7607,6 +7737,7 @@ impl ClientCryptoConnection {
         true
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn enqueue_routed_datagram_inner(&mut self, datagram: RoutedDatagram) {
         let contents_len = datagram.contents.len();
         let mut queued_bytes = self
@@ -7625,6 +7756,7 @@ impl ClientCryptoConnection {
         self.routed_datagrams.push_back(datagram);
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn pop_routed_datagram(&mut self) -> Option<RoutedDatagram> {
         self.routed_datagrams.pop_front()
     }
@@ -7857,6 +7989,7 @@ impl ClientCryptoConnection {
         self.largest_handshake_received
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn set_initial_token(&mut self, token: impl Into<Vec<u8>>) {
         self.initial_token = token.into();
         #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
@@ -7864,18 +7997,23 @@ impl ClientCryptoConnection {
             .set_initial_token(self.initial_token.clone());
     }
 
-    fn handle_retry_packet(&mut self, packet: &[u8]) -> Result<(), ConnectionError> {
-        let (header, _tag) =
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    fn handle_retry_packet(&mut self, packet: &[u8]) -> Result<bool, ConnectionError> {
+        if self.retry_source_cid.is_some() || self.peer_initial_source_cid.is_some() {
+            return Ok(false);
+        }
+        let Ok((header, _tag)) =
             quion_proto::packet::decode_retry_packet(packet, &self.original_initial_dst_cid)
-                .map_err(|error| ConnectionError::TransportError(error.transport_code()))?;
+        else {
+            return Ok(false);
+        };
         if header.ty != quion_proto::packet::PacketType::Retry
             || header.version != self.attempted_version
             || header.dst_cid != self.original_src_cid
+            || header.src_cid == self.original_initial_dst_cid
             || header.token.is_empty()
         {
-            return Err(ConnectionError::TransportError(
-                quion_proto::transport_error::TransportErrorCode::ProtocolViolation,
-            ));
+            return Ok(false);
         }
         self.retry_source_cid = Some(header.src_cid.clone());
         self.peer_initial_source_cid = None;
@@ -7911,31 +8049,10 @@ impl ClientCryptoConnection {
             self.initial_builder
                 .set_initial_token(self.initial_token.clone());
         }
-        Ok(())
+        Ok(true)
     }
 
-    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
-    fn observe_server_initial_source_cid(
-        &mut self,
-        source_cid: &quion_proto::cid::ConnectionId,
-    ) -> Result<(), ConnectionError> {
-        if self
-            .peer_initial_source_cid
-            .as_ref()
-            .is_some_and(|existing| existing != source_cid)
-        {
-            return Err(ConnectionError::TransportError(
-                quion_proto::transport_error::TransportErrorCode::ProtocolViolation,
-            ));
-        }
-        if self.peer_initial_source_cid.is_none() {
-            self.peer_initial_source_cid = Some(source_cid.clone());
-            self.initial_builder
-                .set_destination_connection_id(source_cid.clone());
-        }
-        Ok(())
-    }
-
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn validate_version_negotiation_packet(&self, packet: &[u8]) -> Result<u32, ConnectionError> {
         let (header, consumed) = quion_proto::packet::Header::decode(packet, 0)
             .map_err(|error| ConnectionError::TransportError(error.transport_code()))?;
@@ -8007,7 +8124,7 @@ impl ClientCryptoConnection {
     }
 
     #[cfg(all(
-        feature = "runtime-tokio",
+        any(test, feature = "runtime-tokio"),
         any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
     ))]
     fn take_protected_one_rtt_driver(&mut self) -> Option<ProtectedOneRttUdpDriver> {
@@ -8242,6 +8359,26 @@ impl ClientCryptoConnection {
                 );
             }
         };
+        if let quion_proto::packet::Header::Long(header) = &opened.header {
+            if self
+                .peer_initial_source_cid
+                .as_ref()
+                .is_some_and(|cid| cid != &header.src_cid)
+            {
+                return Ok((
+                    ClientInitialCryptoProgress {
+                        dropped_packets: 1,
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                ));
+            }
+            if self.peer_initial_source_cid.is_none() {
+                self.peer_initial_source_cid = Some(header.src_cid.clone());
+                self.initial_builder
+                    .set_destination_connection_id(header.src_cid.clone());
+            }
+        }
         self.largest_initial_received = Some(
             self.largest_initial_received
                 .map_or(opened.packet_number, |largest| {
@@ -8475,6 +8612,7 @@ impl ClientCryptoConnection {
     }
 }
 
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 fn map_udp_error(error: quion_udp::UdpError) -> ConnectionError {
     ConnectionError::Udp(error.to_string())
 }
@@ -8484,6 +8622,7 @@ fn udp_error_into_io(error: quion_udp::UdpError) -> std::io::Error {
     error
 }
 
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 fn unix_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -8521,6 +8660,7 @@ fn clear_runtime_socket_readiness(socket: &tokio::net::UdpSocket) {
     });
 }
 
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 fn earlier_deadline(
     left: Option<web_time::Instant>,
     right: Option<web_time::Instant>,
@@ -8674,6 +8814,7 @@ fn default_connection_id(len: usize) -> quion_proto::cid::ConnectionId {
         .expect("bounded connection ID length must be valid")
 }
 
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 fn derive_stateless_reset_token(
     key: &[u8; 32],
     connection_id: &quion_proto::cid::ConnectionId,
@@ -8686,6 +8827,7 @@ fn derive_stateless_reset_token(
     token
 }
 
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 fn encode_stateless_reset(packet_len: usize, token: [u8; 16]) -> Option<Vec<u8>> {
     if packet_len <= 21 {
         return None;
@@ -8805,6 +8947,18 @@ mod tests {
                 .len(),
             1_400
         );
+        let segment = driver.pending_transmits.pop_front().unwrap().transmit;
+        for _ in 0..64 {
+            driver.pending_transmits.push_back(PendingOneRttTransmit {
+                transmit: segment.clone(),
+                contains_ack: false,
+                packet_count: 1,
+            });
+        }
+        let mut aggregate = driver.pending_transmits.pop_front().unwrap();
+        driver.coalesce_gso_transmits(&mut aggregate, web_time::Instant::now());
+        assert_eq!(aggregate.packet_count, 65_507 / 1_400);
+        assert_eq!(aggregate.packet_count + driver.pending_transmits.len(), 64);
     }
 
     #[test]
@@ -10500,6 +10654,7 @@ mod tests {
                 max_endpoint_routed_datagram_bytes: 64 * 1024 * 1024,
                 max_retry_replay_entries: 1 << 16,
                 retry_enabled: true,
+                #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
                 max_runtime_driver_work_per_tick: DEFAULT_RUNTIME_DRIVER_WORK_PER_TICK,
             },
             &new_cid
@@ -10528,6 +10683,7 @@ mod tests {
             max_endpoint_routed_datagram_bytes: 64 * 1024 * 1024,
             max_retry_replay_entries: 1 << 16,
             retry_enabled: true,
+            #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             max_runtime_driver_work_per_tick: DEFAULT_RUNTIME_DRIVER_WORK_PER_TICK,
         };
         assert!(state.server_connection_capacity_reached(pending_blocked, &new_cid));
@@ -10541,6 +10697,7 @@ mod tests {
             max_endpoint_routed_datagram_bytes: 64 * 1024 * 1024,
             max_retry_replay_entries: 1 << 16,
             retry_enabled: true,
+            #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             max_runtime_driver_work_per_tick: DEFAULT_RUNTIME_DRIVER_WORK_PER_TICK,
         };
         assert!(state.server_connection_capacity_reached(established_blocked, &new_cid));
@@ -10568,6 +10725,7 @@ mod tests {
             max_endpoint_routed_datagram_bytes: 64 * 1024 * 1024,
             max_retry_replay_entries: 1 << 16,
             retry_enabled: true,
+            #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             max_runtime_driver_work_per_tick: DEFAULT_RUNTIME_DRIVER_WORK_PER_TICK,
         };
 
@@ -13523,9 +13681,18 @@ mod tests {
     }
 
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    fn single_initial_test_provider() -> rustls::crypto::CryptoProvider {
+        let mut provider = crate::config::default_crypto_provider();
+        provider
+            .kx_groups
+            .retain(|group| group.name() == rustls::NamedGroup::X25519);
+        provider
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn test_client_config() -> rustls::ClientConfig {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let provider = crate::config::default_crypto_provider();
+        let provider = single_initial_test_provider();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
         rustls::ClientConfig::builder_with_provider(provider.into())
@@ -13539,7 +13706,7 @@ mod tests {
     fn test_server_config() -> rustls::ServerConfig {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let provider = crate::config::default_crypto_provider();
+        let provider = single_initial_test_provider();
         let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()),
         );
@@ -13555,7 +13722,7 @@ mod tests {
     fn test_client_server_configs() -> (rustls::ClientConfig, rustls::ServerConfig) {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let provider = crate::config::default_crypto_provider();
+        let provider = single_initial_test_provider();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
         let client = rustls::ClientConfig::builder_with_provider(provider.clone().into())
@@ -13742,7 +13909,10 @@ mod tests {
         panic!("client did not receive initial response packet");
     }
 
-    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[cfg(all(
+        feature = "runtime-tokio",
+        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+    ))]
     #[test]
     fn runtime_client_retry_publishes_qlog_event() {
         let captured = Arc::new(Mutex::new(Vec::<crate::QlogEvent>::new()));
@@ -13763,8 +13933,6 @@ mod tests {
         let original_dst_cid = quion_proto::cid::ConnectionId::from_slice(b"client-dcid").unwrap();
         let client_crypto = ClientCryptoConnection::new(
             Connection::new(endpoint.local_addr(), "127.0.0.1:4433".parse().unwrap()),
-            endpoint.local_addr(),
-            "127.0.0.1:4433".parse().unwrap(),
             original_dst_cid.clone(),
             route_cid.clone(),
             quion_proto::packet::QUIC_VERSION_1,
@@ -13811,7 +13979,10 @@ mod tests {
         )));
     }
 
-    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[cfg(all(
+        feature = "runtime-tokio",
+        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+    ))]
     #[test]
     fn runtime_client_version_negotiation_publishes_qlog_event() {
         let captured = Arc::new(Mutex::new(Vec::<crate::QlogEvent>::new()));
@@ -13832,8 +14003,6 @@ mod tests {
         let original_dst_cid = quion_proto::cid::ConnectionId::from_slice(b"client-dcid").unwrap();
         let client_crypto = ClientCryptoConnection::new(
             Connection::new(endpoint.local_addr(), "127.0.0.1:4433".parse().unwrap()),
-            endpoint.local_addr(),
-            "127.0.0.1:4433".parse().unwrap(),
             original_dst_cid.clone(),
             route_cid.clone(),
             quion_proto::packet::VERSION_NEGOTIATION_PROBE,
@@ -13877,15 +14046,16 @@ mod tests {
         )));
     }
 
-    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[cfg(all(
+        feature = "runtime-tokio",
+        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+    ))]
     #[test]
     fn queued_short_connect_packet_decodes_with_route_cid_length() {
         let endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         let route_cid = quion_proto::cid::ConnectionId::from_slice(b"client-scid").unwrap();
         let mut client_crypto = ClientCryptoConnection::new(
             Connection::new(endpoint.local_addr(), "127.0.0.1:4433".parse().unwrap()),
-            endpoint.local_addr(),
-            "127.0.0.1:4433".parse().unwrap(),
             quion_proto::cid::ConnectionId::from_slice(b"client-dcid").unwrap(),
             route_cid.clone(),
             quion_proto::packet::QUIC_VERSION_1,
@@ -13932,8 +14102,6 @@ mod tests {
                 "127.0.0.1:0".parse().unwrap(),
                 "127.0.0.1:4433".parse().unwrap(),
             ),
-            "127.0.0.1:0".parse().unwrap(),
-            "127.0.0.1:4433".parse().unwrap(),
             quion_proto::cid::ConnectionId::from_slice(b"client-dcid").unwrap(),
             quion_proto::cid::ConnectionId::from_slice(b"client-scid").unwrap(),
             quion_proto::packet::QUIC_VERSION_1,
@@ -13967,8 +14135,6 @@ mod tests {
         let route_cid = quion_proto::cid::ConnectionId::from_slice(b"client-scid").unwrap();
         let mut client_crypto = ClientCryptoConnection::new(
             Connection::new(endpoint.local_addr(), "127.0.0.1:4433".parse().unwrap()),
-            endpoint.local_addr(),
-            "127.0.0.1:4433".parse().unwrap(),
             quion_proto::cid::ConnectionId::from_slice(b"client-dcid").unwrap(),
             route_cid.clone(),
             quion_proto::packet::QUIC_VERSION_1,

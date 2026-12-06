@@ -4,6 +4,7 @@
 use libfuzzer_sys::fuzz_target;
 
 #[cfg(feature = "fuzzing")]
+#[allow(deprecated, reason = "the ring backend is explicitly selected")]
 fn keys() -> (
     quion_proto::crypto::rustls::RustlsKeyStore,
     quion_proto::crypto::rustls::RustlsKeyStore,

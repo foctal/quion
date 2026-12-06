@@ -245,6 +245,8 @@ fn datagram_receive(iterations: usize) {
     .encode();
     let protocol_now = web_time::Instant::now();
     let mut connection = Connection::new();
+    connection
+        .set_receive_datagram_frame_size(Some(VarInt::try_from(encoded.len() as u64).unwrap()));
     let started = Instant::now();
     for _ in 0..iterations {
         let decoded = Frame::decode(black_box(&encoded)).unwrap().0;

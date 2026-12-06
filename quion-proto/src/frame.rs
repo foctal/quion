@@ -166,14 +166,14 @@ impl Frame {
             },
             0x06 => {
                 let offset = r.get_var()?;
-                let len = r.get_var()?.into_inner() as usize;
+                let len = r.get_var()?.as_length()?;
                 Self::Crypto {
                     offset,
                     data: r.get_bytes(len)?.to_vec(),
                 }
             }
             0x07 => {
-                let len = r.get_var()?.into_inner() as usize;
+                let len = r.get_var()?.as_length()?;
                 if len == 0 {
                     return Err(CodecError::Transport(
                         TransportErrorCode::FrameEncodingError,
@@ -189,7 +189,7 @@ impl Frame {
                     VarInt::ZERO
                 };
                 let data_len = if ty & 0x02 != 0 {
-                    r.get_var()?.into_inner() as usize
+                    r.get_var()?.as_length()?
                 } else {
                     r.remaining()
                 };
@@ -239,7 +239,7 @@ impl Frame {
             0x1c => {
                 let error_code = TransportErrorCode::from(r.get_var()?.into_inner());
                 let frame_type = r.get_var()?;
-                let len = r.get_var()?.into_inner() as usize;
+                let len = r.get_var()?.as_length()?;
                 Self::ConnectionClose {
                     error_code,
                     frame_type,
@@ -248,7 +248,7 @@ impl Frame {
             }
             0x1d => {
                 let error_code = r.get_var()?;
-                let len = r.get_var()?.into_inner() as usize;
+                let len = r.get_var()?.as_length()?;
                 Self::ApplicationClose {
                     error_code,
                     reason: r.get_bytes(len)?.to_vec(),
@@ -275,7 +275,7 @@ impl Frame {
             }
             0x30 | 0x31 => {
                 let data_len = if ty == 0x31 {
-                    r.get_var()?.into_inner() as usize
+                    r.get_var()?.as_length()?
                 } else {
                     r.remaining()
                 };

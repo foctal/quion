@@ -51,7 +51,8 @@ trap 'status=$?; trap - EXIT; cleanup "${status}"; exit "${status}"' EXIT
 
 cert_path="${test_directory}/certificate.pem"
 key_path="${test_directory}/private-key.pem"
-expected_path="${test_directory}/quion-interop"
+mkdir -p "${test_directory}/www"
+expected_path="${test_directory}/www/quion-interop"
 quion_client_output="${test_directory}/quion-client-response"
 quiche_client_output="${test_directory}/quiche-client-response"
 mkdir -p "${quiche_client_output}"
@@ -77,7 +78,7 @@ docker run \
   --publish "127.0.0.1:${QUICHE_SERVER_PORT}:4433/udp" \
   --volume "${cert_path}:/cert.pem:ro" \
   --volume "${key_path}:/key.pem:ro" \
-  --volume "${test_directory}:/www:ro" \
+  --volume "${test_directory}/www:/www:ro" \
   "${QUICHE_IMAGE}" \
   quiche-server \
   --listen "0.0.0.0:4433" \
@@ -194,7 +195,7 @@ docker run \
   --publish "127.0.0.1:${QUICHE_SERVER_PORT}:4433/udp" \
   --volume "${cert_path}:/cert.pem:ro" \
   --volume "${key_path}:/key.pem:ro" \
-  --volume "${test_directory}:/www:ro" \
+  --volume "${test_directory}/www:/www:ro" \
   "${QUICHE_IMAGE}" \
   quiche-server \
   --listen "0.0.0.0:4433" \
@@ -285,7 +286,7 @@ docker run \
   --publish "127.0.0.1:${QUICHE_SERVER_PORT}:4433/udp" \
   --volume "${cert_path}:/cert.pem:ro" \
   --volume "${key_path}:/key.pem:ro" \
-  --volume "${test_directory}:/www:ro" \
+  --volume "${test_directory}/www:/www:ro" \
   "${QUICHE_IMAGE}" \
   quiche-server \
   --listen "0.0.0.0:4433" \
@@ -389,7 +390,7 @@ docker run \
   --publish "127.0.0.1:${QUICHE_SERVER_PORT}:4433/udp" \
   --volume "${cert_path}:/cert.pem:ro" \
   --volume "${key_path}:/key.pem:ro" \
-  --volume "${test_directory}:/www:ro" \
+  --volume "${test_directory}/www:/www:ro" \
   "${QUICHE_IMAGE}" \
   quiche-server \
   --listen "0.0.0.0:4433" \

@@ -359,6 +359,7 @@ fn environment_usize(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+#[allow(deprecated, reason = "the ring backend is explicitly selected")]
 fn install_crypto_provider() {
     INSTALL_CRYPTO_PROVIDER.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();

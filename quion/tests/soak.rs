@@ -462,6 +462,7 @@ async fn handshake_and_stream_recovery_survive_deterministic_network_impairment(
     let client_connection = Arc::new(Mutex::new(None::<Connection>));
     let server_connection = Arc::new(Mutex::new(None::<Connection>));
     let datagram_delivered = Arc::new(Notify::new());
+    let (begin_datagrams, datagrams_started) = oneshot::channel();
 
     let server = server_endpoint.clone();
     let server_progress = server_streams_completed.clone();
@@ -481,6 +482,8 @@ async fn handshake_and_stream_recovery_survive_deterministic_network_impairment(
             server_progress.store(stream_index + 1, Ordering::Relaxed);
         }
 
+        // The last queued stream echo can still be in flight under loss.
+        datagrams_started.await.unwrap();
         let mut datagrams_received = 0usize;
         while datagrams_received < IMPAIRED_DATAGRAMS {
             let wait = if datagrams_received == 0 {
@@ -522,6 +525,7 @@ async fn handshake_and_stream_recovery_survive_deterministic_network_impairment(
             client_progress.store(stream_index + 1, Ordering::Relaxed);
         }
 
+        begin_datagrams.send(()).unwrap();
         let delivered = datagram_delivered.notified();
         tokio::pin!(delivered);
         let mut delivery_observed = false;

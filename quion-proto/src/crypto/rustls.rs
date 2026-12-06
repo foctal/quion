@@ -138,6 +138,9 @@ impl RustlsSession {
         }
     }
 
+    /// Reads handshake bytes when the caller handles encryption-level boundaries.
+    /// Use `CryptoSession::read_tls_at` when the encryption level is available.
+    #[allow(deprecated, reason = "compatibility API has no packet number space")]
     pub fn read_handshake(&mut self, plaintext: &[u8]) -> Result<()> {
         self.lock().read_hs(plaintext).map_err(map_rustls_error)
     }
@@ -173,6 +176,23 @@ impl CryptoSession for RustlsSession {
     fn write_tls(&mut self, out: &mut Vec<u8>) -> Result<()> {
         let _ = self.write_handshake(out);
         Ok(())
+    }
+
+    fn read_tls_at(&mut self, level: super::EncryptionLevel, input: &[u8]) -> Result<()> {
+        use super::EncryptionLevel;
+        let space = match level {
+            EncryptionLevel::Initial => quic::Space::Initial,
+            EncryptionLevel::Handshake => quic::Space::Handshake,
+            EncryptionLevel::OneRtt => quic::Space::ApplicationData,
+            EncryptionLevel::ZeroRtt => {
+                return Err(CodecError::Transport(
+                    crate::transport_error::TransportErrorCode::ProtocolViolation,
+                ));
+            }
+        };
+        self.lock()
+            .read_hs_in_space(input, space)
+            .map_err(map_rustls_error)
     }
 
     fn read_tls(&mut self, input: &[u8]) -> Result<()> {
@@ -797,7 +817,10 @@ impl RustlsPacketKeys {
         let Header::Long(ref long) = header else {
             return Err(CodecError::MalformedPacket);
         };
-        let length = long.length.ok_or(CodecError::MalformedPacket)?.into_inner() as usize;
+        let length = long
+            .length
+            .ok_or(CodecError::MalformedPacket)?
+            .as_length()?;
         if length < packet_number_len {
             return Err(CodecError::MalformedPacket);
         }
@@ -1311,6 +1334,7 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(feature = "rustls-ring")]
+    #[allow(deprecated, reason = "the ring backend is explicitly selected")]
     fn negotiated_aead_limits_match_each_supported_ring_cipher() {
         let cases = [
             (
@@ -1333,7 +1357,13 @@ pub(crate) mod tests {
         for (suite, confidentiality_limit, integrity_limit) in cases {
             let mut provider = ring::default_provider();
             provider.cipher_suites = vec![suite];
-            let (_, _, client_keys, server_keys, _) = simulated_handshake_with_provider(provider);
+            let initial_suite = ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
+            if suite != initial_suite {
+                provider.cipher_suites.push(initial_suite);
+            }
+            let (client, _, client_keys, server_keys, _) =
+                simulated_handshake_with_provider(provider);
+            assert_eq!(client.lock().negotiated_cipher_suite(), Some(suite));
             for keys in [&client_keys, &server_keys] {
                 assert_eq!(
                     keys.one_rtt_confidentiality_limit(),
@@ -1446,6 +1476,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "rustls-ring")]
+    #[allow(deprecated, reason = "the ring backend is explicitly selected")]
     fn default_test_crypto_provider() -> rustls::crypto::CryptoProvider {
         ring::default_provider()
     }

@@ -27,7 +27,6 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - uses: taiki-e/install-action@cargo-deny
       - run: cargo deny check
-      - uses: taiki-e/install-action@cargo-fuzz
       - run: cargo build --manifest-path fuzz/Cargo.toml --all-features
 
   alternate-crypto:
@@ -99,6 +98,9 @@ jobs:
             fuzz/artifacts/${{ matrix.target }}/
 
   miri:
+    env:
+      PROPTEST_DISABLE_FAILURE_PERSISTENCE: "1"
+      MIRIFLAGS: -Zmiri-env-forward=PROPTEST_DISABLE_FAILURE_PERSISTENCE
     name: Miri core logic
     runs-on: ubuntu-latest
     steps:
@@ -135,6 +137,9 @@ jobs:
       - run: ./scripts/interop/quiche-smoke.sh
 
   benchmarks:
+    defaults:
+      run:
+        shell: bash
     name: Benchmark result collection
     runs-on: ubuntu-latest
     steps:
@@ -142,7 +147,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo bench -p quion-proto --bench congestion | tee congestion.txt
-      - run: cargo bench -p quion-proto --bench hot_paths | tee hot-paths.txt
+      - run: cargo bench -p quion-proto --features rustls-ring --bench hot_paths | tee hot-paths.txt
       - run: cargo bench -p quion-udp --bench udp --all-features | tee udp.txt
       - run: cargo bench -p quion --bench compare_quinn | tee compare-quinn.jsonl
       - run: QUION_PROFILE_OUTPUT_DIR=allocation-profiles ./scripts/profile-allocations.sh all

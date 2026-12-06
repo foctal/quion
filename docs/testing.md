@@ -12,7 +12,7 @@ The main CI job runs:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --lib --bins --tests -- -D warnings
-cargo test --workspace
+cargo test --workspace --features quion-udp/gso,quion-udp/gro
 python3 scripts/interop/test-matrix.py
 python3 scripts/test-benchmark-summary.py
 ```
@@ -21,49 +21,9 @@ Automatic CI also runs bare, ring-only, AWS-LC-only, and all-feature tests
 and rustdoc warning checks, the Rust 1.88 MSRV check, dependency policy, and
 high-level loopback/regression tests on Linux, macOS, and Windows. The manually
 dispatched `Extended validation` workflow adds fuzz, Miri, soak, external interop,
-and benchmark work. Release candidates must additionally run:
-
-```sh
-./scripts/fuzz-smoke.sh
-QUION_SOAK_CONNECTIONS=100 ./scripts/soak.sh
-./scripts/interop/quiche-smoke.sh
-./scripts/interop/run-matrix.sh
-cargo bench -p quion-proto --bench congestion
-cargo bench -p quion-udp --bench udp --all-features
-./scripts/profile-allocations.sh all
-./scripts/profile-runtime.sh
-```
-
-The manually dispatched workflow's one-minute fuzz runs are regression smoke
-tests; they do not replace the release fuzzing budget below.
-
-`scripts/profile-allocations.sh rss` runs the quion and Quinn idle-connection
-scenarios in separate child processes at configurable baseline and measured
-populations. It records peak RSS from `/usr/bin/time` and emits the population
-slope as JSON. `scripts/profile-allocations.sh call-sites` builds the dedicated
-symbolized `dhat` Cargo profile and emits one DHAT heap artifact plus a compact
-JSON summary per stack. Outputs default to a timestamped directory under
-`target/quion-profiles`; set `QUION_PROFILE_OUTPUT_DIR` to retain them as CI
-artifacts. `QUION_PROFILE_CALLSITE_SCENARIO` selects the isolated workload;
-the corresponding `QUION_PROFILE_CALLSITE_BULK_BYTES`, `DATAGRAMS`,
-`MANY_STREAMS`, `ACTIVE_STREAMS`, `ACTIVE_STREAM_WARMUP`,
-`SHORT_CONNECTIONS`, `ECHO_ITERATIONS`, `IDLE_CONNECTIONS`, `RECOVERY_BYTES`,
-`RECOVERY_LOSS_INTERVAL`, and `RECOVERY_REORDER_INTERVAL` variables set its
-size and deterministic impairment. The extended workflow executes both modes.
-
-`scripts/profile-runtime.sh` builds the comparison benchmark with
-`tokio_unstable` in an isolated Cargo configuration and runs quion and Quinn in
-separate processes. It records per-trial Tokio worker busy time, task polls and
-task scheduling events, plus whole-process POSIX user and system CPU time.
-`QUION_RUNTIME_PROFILE_TRIALS`, `QUION_RUNTIME_PROFILE_WARMUP_BYTES`, and
-`QUION_RUNTIME_PROFILE_BYTES` configure the workload; use
-`QUION_RUNTIME_PROFILE_OUTPUT_DIR` to select the retained artifact directory.
-
-The `endpoint-shutdown` comparison is part of the normal `compare_quinn`
-benchmark and therefore of the extended release gate. It measures complete
-connection removal from both endpoint registries after bilateral graceful
-close. `QUION_COMPARE_SHUTDOWNS` controls the independent endpoint pairs per
-trial; `QUION_COMPARE_SCENARIO=endpoint-shutdown` isolates the workload.
+and benchmarks. The [release checklist](release-checklist.md) lists the
+candidate checks. See [benchmarking and profiling](performance.md) for
+workloads, metrics, and commands.
 
 ## Soak profiles
 

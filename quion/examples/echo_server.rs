@@ -3,7 +3,7 @@
     any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
 ))]
 
-use std::{error::Error, fs, net::SocketAddr, path::Path};
+use std::{error::Error, fs, io::Write, net::SocketAddr, path::Path};
 
 use quion::{Endpoint, ServerConfig};
 
@@ -17,8 +17,11 @@ async fn handle_connection(connection: quion::Connection) -> Result<(), Box<dyn 
 }
 
 fn ensure_example_certificates(cert_path: &Path, key_path: &Path) -> Result<(), Box<dyn Error>> {
-    if cert_path.exists() && key_path.exists() {
+    if cert_path.try_exists()? && key_path.try_exists()? {
         return Ok(());
+    }
+    if cert_path.try_exists()? || key_path.try_exists()? {
+        return Err("both the certificate and its private key must be present".into());
     }
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
@@ -32,8 +35,20 @@ fn ensure_example_certificates(cert_path: &Path, key_path: &Path) -> Result<(), 
     {
         fs::create_dir_all(parent)?;
     }
-    fs::write(cert_path, cert.pem())?;
-    fs::write(key_path, signing_key.serialize_pem())?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut key = options.open(key_path)?;
+    key.write_all(signing_key.serialize_pem().as_bytes())?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(cert_path)?
+        .write_all(cert.pem().as_bytes())?;
     Ok(())
 }
 
@@ -66,7 +81,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     loop {
         let incoming = endpoint.accept().await.ok_or("endpoint closed")?;
-        let connection = incoming.await?;
-        handle_connection(connection).await?;
+        if let Err(error) = async { handle_connection(incoming.await?).await }.await {
+            eprintln!("echo connection failed: {error}");
+        }
     }
 }

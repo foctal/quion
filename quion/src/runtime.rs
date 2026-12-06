@@ -11,8 +11,7 @@ pub type RuntimeFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 ///
 /// UDP readiness remains owned by the endpoint driver, while this trait keeps
 /// task spawning, timer waits, and cooperative yielding independent from
-/// protocol state. A future `runtime-smol` implementation can implement this
-/// boundary without changing the sans-I/O core or public stream futures.
+/// protocol state.
 pub trait Runtime: Send + Sync + 'static {
     /// Spawns a detached driver task.
     fn spawn(&self, future: RuntimeFuture<'static>) -> Result<(), ConnectionError>;

@@ -20,9 +20,32 @@ pub struct UdpSocket {
 
 impl UdpSocket {
     pub fn bind(addr: SocketAddr) -> Result<Self> {
-        let inner = StdUdpSocket::bind(addr)?;
-        inner.set_nonblocking(true)?;
+        Self::from_std(StdUdpSocket::bind(addr)?)
+    }
+
+    /// Adopts a bound, unconnected UDP socket and sets it to nonblocking mode.
+    /// Relinquish all other readers before transferring ownership.
+    pub fn from_std(inner: StdUdpSocket) -> Result<Self> {
         let local_addr = inner.local_addr()?;
+        if local_addr.port() == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "socket must be bound",
+            )
+            .into());
+        }
+        match inner.peer_addr() {
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "socket must be unconnected",
+                )
+                .into());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {}
+            Err(error) => return Err(error.into()),
+        }
+        inner.set_nonblocking(true)?;
         let capabilities = cmsg::configure(&inner);
         Ok(Self {
             inner,
@@ -94,10 +117,19 @@ impl UdpSocket {
         self.capabilities.gro
     }
 
+    /// Receives one kernel message, returning `None` if the socket is empty.
+    /// With Linux GRO enabled, the buffer must fit the aggregate payload.
+    /// [`RecvMeta::segment_size`] identifies the individual datagrams.
     pub fn recv(&self, buffer: &mut [u8]) -> Result<Option<RecvMeta>> {
         #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
         {
-            Ok(cmsg::recv(&self.inner, self.local_addr, buffer)?)
+            Ok(cmsg::recv(
+                &self.inner,
+                #[cfg(windows)]
+                self.capabilities.receive_message,
+                self.local_addr,
+                buffer,
+            )?)
         }
         #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
         {
@@ -116,6 +148,9 @@ impl UdpSocket {
         }
     }
 
+    /// Appends received datagrams to `batch` without blocking.
+    /// `buffer_size` limits each datagram's payload. Linux GRO can deliver
+    /// multiple datagrams per receive slot and exceed `max_datagrams`.
     pub fn recv_batch(
         &self,
         batch: &mut BatchRecv,
@@ -127,6 +162,10 @@ impl UdpSocket {
         {
             let received = cmsg::recv_batch(
                 &self.inner,
+                #[cfg(windows)]
+                self.capabilities.receive_message,
+                #[cfg(target_os = "linux")]
+                self.capabilities.gro,
                 self.local_addr,
                 batch,
                 receive_capacity,
@@ -158,7 +197,13 @@ impl UdpSocket {
     pub fn send(&self, transmit: &Transmit) -> Result<usize> {
         #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
         {
-            Ok(cmsg::send(&self.inner, self.local_addr, transmit)?)
+            Ok(cmsg::send(
+                &self.inner,
+                #[cfg(windows)]
+                self.capabilities.receive_message,
+                self.local_addr,
+                transmit,
+            )?)
         }
         #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
         {
@@ -171,7 +216,13 @@ impl UdpSocket {
     pub fn send_batch(&self, batch: &BatchSend) -> Result<usize> {
         #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
         {
-            Ok(cmsg::send_batch(&self.inner, self.local_addr, batch)?)
+            Ok(cmsg::send_batch(
+                &self.inner,
+                #[cfg(windows)]
+                self.capabilities.receive_message,
+                self.local_addr,
+                batch,
+            )?)
         }
         #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
         {
@@ -180,10 +231,39 @@ impl UdpSocket {
                 match self.send(transmit) {
                     Ok(_) => sent += 1,
                     Err(UdpError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) if sent > 0 => break,
                     Err(error) => return Err(error),
                 }
             }
             Ok(sent)
         }
+    }
+}
+
+#[cfg(test)]
+mod adoption_tests {
+    use super::*;
+
+    #[test]
+    fn adopts_only_bound_unconnected_sockets_and_preserves_queued_datagrams() {
+        let socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let sender = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.send_to(b"queued", address).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(socket.peek_from(&mut [0; 64]).unwrap().0, 6);
+        let adopted = UdpSocket::from_std(socket).unwrap();
+        assert_eq!(adopted.local_addr().unwrap(), address);
+        let mut bytes = [0u8; 64];
+        let meta = adopted.recv(&mut bytes).unwrap().unwrap();
+        assert_eq!(&bytes[..meta.len], b"queued");
+        sender.connect(address).unwrap();
+        let crate::UdpError::Io(error) = UdpSocket::from_std(sender).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        let unbound =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+        assert!(UdpSocket::from_std(unbound.into()).is_err());
     }
 }

@@ -4,7 +4,9 @@
 
 - The protocol and high-level crates deny `unsafe_code`. The UDP crate uses
   platform-specific unsafe code for socket operations.
-- QUIC-TLS handshakes are backed by rustls.
+- QUIC-TLS handshakes use rustls. The default ring provider supports classical
+  key exchange. Select `rustls-aws-lc-rs` with default features disabled when
+  using the AWS-LC provider.
 - Retry token validation and transport parameter decoding are covered by unit
   and integration tests.
 - Remote path and anti-amplification state has a configurable endpoint limit
@@ -16,7 +18,7 @@
   and keyed Retry source connection-ID sequences from the operating system
   random source. Every Retry token authenticates its selected source connection
   ID, preventing a valid token from being moved onto another pending route.
-- The high-level client and server examples perform authenticated TLS
+- The echo client and server examples perform authenticated TLS
   handshakes with certificate verification.
 - 0-RTT remains rejected unless both the Cargo feature and explicit endpoint
   builder opt-in are present. Custom rustls configurations cannot bypass this

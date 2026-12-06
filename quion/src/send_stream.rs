@@ -257,6 +257,14 @@ impl SendStream {
         if let Err(error) = self.check_stopped_or_closed() {
             return Poll::Ready(Err(error));
         }
+        if self.finished {
+            return Poll::Ready(Err(map_write_error(quion_proto::CodecError::Transport(
+                quion_proto::transport_error::TransportErrorCode::StreamStateError,
+            ))));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         if let (Some(proto), Some(stream_id)) = (&self.proto, self.stream_id) {
             let mut proto = proto
                 .lock()

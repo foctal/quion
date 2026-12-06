@@ -96,7 +96,6 @@ impl Default for PathBudget {
     }
 }
 
-#[derive(Debug)]
 pub struct Endpoint {
     stats: EndpointStats,
     routes: BTreeMap<ConnectionId, ConnectionRoute>,
@@ -130,6 +129,17 @@ pub enum ConnectionRouteKind {
 pub struct ConnectionRoute {
     pub connection: usize,
     pub kind: ConnectionRouteKind,
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("stats", &self.stats)
+            .field("routes", &self.routes.len())
+            .field("paths", &self.paths.len())
+            .field("retry_enabled", &self.retry_enabled)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Endpoint {
@@ -166,7 +176,7 @@ impl Endpoint {
     }
 
     pub fn set_max_retry_replay_entries(&mut self, max_entries: usize) {
-        self.replay = TokenReplayCache::with_capacity(max_entries);
+        self.replay.set_capacity(max_entries);
     }
 
     pub fn set_retry_enabled(&mut self, enabled: bool) {
@@ -294,7 +304,7 @@ impl Endpoint {
         }
         if !self
             .replay
-            .insert(&header.token, now_ms, retry_lifetime_ms())
+            .insert(&header.token, now_ms, self.retry.lifetime_ms())
         {
             return Ok(Admission::Drop);
         }
@@ -427,10 +437,6 @@ impl Default for Endpoint {
             ConnectionId::from_slice(&retry_source_cid_bytes).unwrap_or(ConnectionId::EMPTY),
         )
     }
-}
-
-const fn retry_lifetime_ms() -> u64 {
-    30_000
 }
 
 #[cfg(test)]
@@ -653,7 +659,7 @@ mod tests {
     #[test]
     fn retry_token_admits_new_connection_and_validates_path() {
         let manager =
-            RetryTokenManager::new(RetryTokenKey::new(1, [4; 32]), Duration::from_secs(30));
+            RetryTokenManager::new(RetryTokenKey::new(1, [4; 32]), Duration::from_secs(60));
         let mut endpoint =
             Endpoint::with_retry(manager.clone(), ConnectionId::from_slice(b"retry").unwrap());
         let remote = "127.0.0.1:4433".parse().unwrap();
@@ -677,10 +683,11 @@ mod tests {
             }
         );
         assert_eq!(endpoint.path(remote).available(), u64::MAX);
+        endpoint.set_max_retry_replay_entries(2);
 
         assert_eq!(
             endpoint
-                .admit_initial(remote, &initial_header(token), 1200, 201)
+                .admit_initial(remote, &initial_header(token), 1200, 40_000)
                 .unwrap(),
             Admission::Drop
         );

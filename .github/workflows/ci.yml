@@ -26,7 +26,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check --all
       - run: cargo clippy --workspace --lib --bins --tests -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo test --workspace --features quion-udp/gso,quion-udp/gro
       - run: python3 scripts/interop/test-matrix.py
       - run: python3 scripts/test-benchmark-summary.py
 
@@ -36,7 +36,6 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - ubuntu-latest
           - macos-latest
           - windows-latest
     runs-on: ${{ matrix.os }}

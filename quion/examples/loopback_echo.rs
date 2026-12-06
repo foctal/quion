@@ -31,6 +31,7 @@ fn test_client_server_configs() -> (rustls::ClientConfig, rustls::ServerConfig) 
 }
 
 #[cfg(feature = "rustls-ring")]
+#[allow(deprecated, reason = "the ring backend is explicitly selected")]
 fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
@@ -71,7 +72,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let (mut send, _) = connection.open_bi().await.expect("open bi failed");
             send.write_all(&payload).await.expect("echo write failed");
             send.finish().expect("echo finish failed");
-            connection.close(VarInt::from_u32(0), b"server done");
         })
     };
 

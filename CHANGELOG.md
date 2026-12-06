@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.0
+
+- Add `Endpoint::client_from_socket`, `Endpoint::server_from_socket`, and
+  `quion_udp::UdpSocket::from_std` for bound, unconnected UDP sockets.
+- Wake concurrent stream, datagram, accept, and close waiters independently.
+- Release congestion-window capacity when an MTU probe is lost so stream
+  transfers can continue after packet loss.
+- Use the configured Retry lifetime for replay detection. Preserve retained
+  entries when resizing the cache and omit Retry keys from debug output.
+- Bound UDP batch buffer reuse and Linux GSO payloads. Preserve IPv6 peer scope
+  IDs on Unix and look up Winsock receive extensions per socket. Receive full
+  Linux GRO aggregates before applying the per-datagram buffer limit.
+- Check wire lengths on 32-bit targets, correct QUIC v2 Initial key derivation,
+  and pass packet number spaces to rustls when processing handshake data.
+- Complete fragmented ClientHello handshakes with Retry, including the default
+  AWS-LC hybrid key exchange. Discard duplicate Retry packets.
+- Update TLS and runtime dependencies and fix early connection closure in the
+  standalone examples.
+
 ## 0.2.2
 
 - Fix UDP sends on Windows with an unspecified source IP by omitting

@@ -343,6 +343,7 @@ impl TransportConfig {
         self
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) const fn max_connections(&self) -> usize {
         self.max_connections
     }
@@ -356,6 +357,7 @@ impl TransportConfig {
         self
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) const fn max_pending_handshakes(&self) -> usize {
         self.max_pending_handshakes
     }
@@ -369,6 +371,7 @@ impl TransportConfig {
         self
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) const fn max_established_connections(&self) -> usize {
         self.max_established_connections
     }
@@ -449,6 +452,7 @@ impl TransportConfig {
         self
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) const fn max_runtime_driver_work_per_tick(&self) -> usize {
         self.max_runtime_driver_work_per_tick
     }
@@ -538,12 +542,11 @@ pub struct ClientConfigBuilder {
 
 impl ClientConfigBuilder {
     /// Loads the operating system's native root certificate store.
-    pub fn with_native_roots(mut self) -> ConfigResult<Self> {
+    pub fn with_native_roots(self) -> ConfigResult<Self> {
         #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
         {
             let roots = load_native_roots()?;
-            self = self.with_root_certificates(roots)?;
-            Ok(self)
+            self.with_root_certificates(roots)
         }
 
         #[cfg(not(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")))]
@@ -574,14 +577,13 @@ impl ClientConfigBuilder {
 
     /// Loads trusted root certificates from a PEM file.
     pub fn with_root_certificates_from_pem_file(
-        mut self,
+        self,
         certs: impl AsRef<Path>,
     ) -> ConfigResult<Self> {
         #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
         {
             let roots = load_root_certificates(certs.as_ref())?;
-            self = self.with_root_certificates(roots)?;
-            Ok(self)
+            self.with_root_certificates(roots)
         }
 
         #[cfg(not(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")))]
@@ -754,7 +756,7 @@ impl ServerConfigBuilder {
 
     /// Loads a certificate chain and private key from PEM files.
     pub fn with_single_cert_from_pem_files(
-        mut self,
+        self,
         cert: impl AsRef<Path>,
         key: impl AsRef<Path>,
     ) -> ConfigResult<Self> {
@@ -762,8 +764,7 @@ impl ServerConfigBuilder {
         {
             let certs = load_cert_chain(cert.as_ref())?;
             let key = load_private_key(key.as_ref())?;
-            self = self.with_single_cert(certs, key)?;
-            Ok(self)
+            self.with_single_cert(certs, key)
         }
 
         #[cfg(not(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")))]
@@ -953,6 +954,7 @@ fn map_rustls_config_error(error: impl core::fmt::Display) -> ConfigError {
 }
 
 #[cfg(feature = "rustls-ring")]
+#[allow(deprecated, reason = "the ring backend is explicitly selected")]
 pub(crate) fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
