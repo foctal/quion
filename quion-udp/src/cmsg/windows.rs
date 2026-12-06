@@ -8,7 +8,6 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     os::windows::io::AsRawSocket,
     ptr,
-    sync::OnceLock,
 };
 
 use windows_sys::Win32::Networking::WinSock;
@@ -23,10 +22,9 @@ const OPTION_ON: u32 = 1;
 
 type ReceiveMessageFn = WinSock::LPFN_WSARECVMSG;
 
-static RECEIVE_MESSAGE: OnceLock<ReceiveMessageFn> = OnceLock::new();
-
 pub(crate) fn configure(socket: &UdpSocket) -> Capabilities {
-    if receive_message_function(socket).is_none() {
+    let receive_message = receive_message_function(socket);
+    if receive_message.is_none() {
         return Capabilities::PORTABLE;
     }
 
@@ -59,15 +57,17 @@ pub(crate) fn configure(socket: &UdpSocket) -> Capabilities {
         interface,
         gso: false,
         gro: false,
+        receive_message,
     }
 }
 
 pub(crate) fn recv(
     socket: &UdpSocket,
+    receive_message: ReceiveMessageFn,
     bound_local: SocketAddr,
     buffer: &mut [u8],
 ) -> io::Result<Option<RecvMeta>> {
-    let Some(receive_message) = receive_message_function(socket) else {
+    let Some(receive_message) = receive_message else {
         return portable_recv(socket, bound_local, buffer);
     };
 
@@ -134,6 +134,7 @@ pub(crate) fn recv(
 
 pub(crate) fn recv_batch(
     socket: &UdpSocket,
+    receive_message: ReceiveMessageFn,
     bound_local: SocketAddr,
     batch: &mut BatchRecv,
     max_datagrams: usize,
@@ -142,7 +143,7 @@ pub(crate) fn recv_batch(
     let mut datagrams = 0;
     for _ in 0..max_datagrams {
         let mut buffer = batch.take_buffer(buffer_size);
-        match recv(socket, bound_local, &mut buffer)? {
+        match recv(socket, receive_message, bound_local, &mut buffer)? {
             Some(meta) => datagrams += batch.push_received(buffer, meta),
             None => {
                 batch.recycle_buffer(buffer);
@@ -155,10 +156,11 @@ pub(crate) fn recv_batch(
 
 pub(crate) fn send(
     socket: &UdpSocket,
+    receive_message: ReceiveMessageFn,
     bound_local: SocketAddr,
     transmit: &Transmit,
 ) -> io::Result<usize> {
-    if receive_message_function(socket).is_none() {
+    if receive_message.is_none() {
         return socket.send_to(&transmit.contents, transmit.destination);
     }
 
@@ -227,14 +229,17 @@ pub(crate) fn send(
 
 pub(crate) fn send_batch(
     socket: &UdpSocket,
+    receive_message: ReceiveMessageFn,
     bound_local: SocketAddr,
     batch: &BatchSend,
 ) -> io::Result<usize> {
     let mut sent = 0;
     for transmit in batch.iter() {
-        match send(socket, bound_local, transmit) {
+        match send(socket, receive_message, bound_local, transmit) {
             Ok(_) => sent += 1,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            // Report the successful prefix. The caller retries the remaining datagrams.
+            Err(_) if sent > 0 => break,
             Err(error) => return Err(error),
         }
     }
@@ -292,29 +297,27 @@ fn is_ipv6_only(socket: WinSock::SOCKET) -> io::Result<bool> {
 }
 
 fn receive_message_function(socket: &UdpSocket) -> ReceiveMessageFn {
-    *RECEIVE_MESSAGE.get_or_init(|| {
-        let guid = WinSock::WSAID_WSARECVMSG;
-        let mut function: ReceiveMessageFn = None;
-        let mut returned = 0;
-        let result = unsafe {
-            WinSock::WSAIoctl(
-                socket.as_raw_socket() as WinSock::SOCKET,
-                WinSock::SIO_GET_EXTENSION_FUNCTION_POINTER,
-                ptr::from_ref(&guid).cast_mut().cast(),
-                mem::size_of_val(&guid) as u32,
-                ptr::from_mut(&mut function).cast(),
-                mem::size_of_val(&function) as u32,
-                &mut returned,
-                ptr::null_mut(),
-                None,
-            )
-        };
-        if result == 0 && returned as usize == mem::size_of_val(&function) {
-            function
-        } else {
-            None
-        }
-    })
+    let guid = WinSock::WSAID_WSARECVMSG;
+    let mut function: ReceiveMessageFn = None;
+    let mut returned = 0;
+    let result = unsafe {
+        WinSock::WSAIoctl(
+            socket.as_raw_socket() as WinSock::SOCKET,
+            WinSock::SIO_GET_EXTENSION_FUNCTION_POINTER,
+            ptr::from_ref(&guid).cast_mut().cast(),
+            mem::size_of_val(&guid) as u32,
+            ptr::from_mut(&mut function).cast(),
+            mem::size_of_val(&function) as u32,
+            &mut returned,
+            ptr::null_mut(),
+            None,
+        )
+    };
+    if result == 0 && returned as usize == mem::size_of_val(&function) {
+        function
+    } else {
+        None
+    }
 }
 
 fn destination_is_ipv4(destination: SocketAddr) -> bool {
@@ -327,7 +330,7 @@ fn push_source_control(
     used: &mut usize,
     source: SocketAddr,
 ) -> io::Result<()> {
-    let address = socket2::SockAddr::from(SocketAddr::new(source.ip(), 0));
+    let address = socket2::SockAddr::from(source);
     match source.ip() {
         IpAddr::V4(_) => {
             let address = unsafe { ptr::read(address.as_ptr().cast::<WinSock::SOCKADDR_IN>()) };

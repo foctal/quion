@@ -17,6 +17,8 @@ pub(crate) struct Capabilities {
     pub interface: bool,
     pub gso: bool,
     pub gro: bool,
+    #[cfg(windows)]
+    pub receive_message: windows_sys::Win32::Networking::WinSock::LPFN_WSARECVMSG,
 }
 
 #[cfg(windows)]
@@ -30,6 +32,8 @@ impl Capabilities {
         interface: false,
         gso: false,
         gro: false,
+        #[cfg(windows)]
+        receive_message: None,
     };
 }
 
@@ -127,6 +131,22 @@ mod platform {
         {
             capabilities.gro = set_flag(fd, libc::IPPROTO_UDP, libc::UDP_GRO);
         }
+        #[cfg(all(target_os = "linux", not(feature = "gro")))]
+        {
+            // A socket can arrive with UDP_GRO already enabled by its owner.
+            let mut enabled: libc::c_int = 0;
+            let mut len = mem::size_of_val(&enabled) as libc::socklen_t;
+            capabilities.gro = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::IPPROTO_UDP,
+                    libc::UDP_GRO,
+                    ptr::from_mut(&mut enabled).cast(),
+                    &mut len,
+                )
+            } == 0
+                && enabled != 0;
+        }
         capabilities
     }
 
@@ -187,18 +207,29 @@ mod platform {
     #[cfg(target_os = "linux")]
     pub(crate) fn recv_batch(
         socket: &UdpSocket,
+        gro: bool,
         bound_local: SocketAddr,
         batch: &mut BatchRecv,
         max_datagrams: usize,
         buffer_size: usize,
     ) -> io::Result<usize> {
-        let count = max_datagrams.min(libc::c_uint::MAX as usize);
+        let count = max_datagrams.min(if gro { 32 } else { libc::c_uint::MAX as usize });
         if count == 0 {
             return Ok(0);
         }
 
         let mut buffers = (0..count)
-            .map(|_| batch.take_buffer(buffer_size))
+            .map(|_| {
+                if gro {
+                    // GRO returns multiple wire datagrams in one kernel message.
+                    batch
+                        .gro_buffers
+                        .pop()
+                        .unwrap_or_else(|| vec![0; u16::MAX as usize])
+                } else {
+                    batch.take_buffer(buffer_size)
+                }
+            })
             .collect::<SmallVec<[Vec<u8>; 32]>>();
         let mut remotes = (0..count)
             .map(|_| MaybeUninit::<libc::sockaddr_storage>::zeroed())
@@ -241,8 +272,12 @@ mod platform {
         };
         if received < 0 {
             let error = io::Error::last_os_error();
-            for buffer in buffers {
-                batch.recycle_buffer(buffer);
+            if gro {
+                batch.gro_buffers.extend(buffers);
+            } else {
+                for buffer in buffers {
+                    batch.recycle_buffer(buffer);
+                }
             }
             return if error.kind() == io::ErrorKind::WouldBlock {
                 Ok(0)
@@ -257,11 +292,25 @@ mod platform {
             let remote = unsafe { remotes[index].assume_init_read() };
             let len = (messages[index].msg_len as usize).min(buffers[index].len());
             let meta = recv_meta(bound_local, &messages[index].msg_hdr, &remote, len)?;
-            let buffer = mem::take(&mut buffers[index]);
-            datagrams += batch.push_received(buffer, meta);
+            if gro {
+                let stride = meta
+                    .segment_size
+                    .filter(|&size| size != 0)
+                    .unwrap_or(len)
+                    .max(1);
+                datagrams +=
+                    batch.copy_segments(&buffers[index][..len], &meta, stride, buffer_size);
+            } else {
+                let buffer = mem::take(&mut buffers[index]);
+                datagrams += batch.push_received(buffer, meta);
+            }
         }
-        for buffer in buffers.into_iter().skip(received) {
-            batch.recycle_buffer(buffer);
+        if gro {
+            batch.gro_buffers.extend(buffers);
+        } else {
+            for buffer in buffers.into_iter().skip(received) {
+                batch.recycle_buffer(buffer);
+            }
         }
         Ok(datagrams)
     }
@@ -364,12 +413,17 @@ mod platform {
         let mut local_ip = None;
         let mut interface = None;
         let mut ecn = None;
-        #[cfg(all(target_os = "linux", feature = "gro"))]
+        #[cfg(target_os = "linux")]
         let mut segment_size = None;
-        #[cfg(not(all(target_os = "linux", feature = "gro")))]
+        #[cfg(not(target_os = "linux"))]
         let segment_size = None;
 
-        let mut header = unsafe { libc::CMSG_FIRSTHDR(message) };
+        // With MSG_CTRUNC the final control may contain only part of its value.
+        let mut header = if message.msg_flags & libc::MSG_CTRUNC == 0 {
+            unsafe { libc::CMSG_FIRSTHDR(message) }
+        } else {
+            ptr::null_mut()
+        };
         while !header.is_null() {
             let level = unsafe { (*header).cmsg_level };
             let kind = unsafe { (*header).cmsg_type };
@@ -398,18 +452,21 @@ mod platform {
             }
             #[cfg(target_vendor = "apple")]
             if level == libc::IPPROTO_IP && kind == libc::IP_RECVIF {
-                let link = unsafe { ptr::read_unaligned(data.cast::<libc::sockaddr_dl>()) };
-                interface = Some(u32::from(link.sdl_index));
+                // sockaddr_dl has a variable-length address after its fixed header.
+                let index = unsafe {
+                    ptr::addr_of!((*data.cast::<libc::sockaddr_dl>()).sdl_index).read_unaligned()
+                };
+                interface = Some(u32::from(index));
             }
             if level == libc::IPPROTO_IPV6 && kind == libc::IPV6_PKTINFO {
                 let info = unsafe { ptr::read_unaligned(data.cast::<libc::in6_pktinfo>()) };
                 local_ip = Some(IpAddr::V6(Ipv6Addr::from(info.ipi6_addr.s6_addr)));
                 interface = Some(info.ipi6_ifindex);
             }
-            #[cfg(all(target_os = "linux", feature = "gro"))]
+            #[cfg(target_os = "linux")]
             if level == libc::IPPROTO_UDP && kind == libc::UDP_GRO {
-                let value = unsafe { ptr::read_unaligned(data.cast::<u16>()) };
-                segment_size = Some(usize::from(value));
+                let value = unsafe { ptr::read_unaligned(data.cast::<libc::c_int>()) };
+                segment_size = usize::try_from(value).ok();
             }
 
             header = unsafe { libc::CMSG_NXTHDR(message, header) };
@@ -719,7 +776,10 @@ mod platform {
                     ipi6_addr: libc::in6_addr {
                         s6_addr: address.octets(),
                     },
-                    ipi6_ifindex: 0,
+                    ipi6_ifindex: match source {
+                        SocketAddr::V6(source) => source.scope_id(),
+                        SocketAddr::V4(_) => 0,
+                    },
                 };
                 push_control(
                     message,
@@ -789,10 +849,13 @@ mod platform {
                 let address = unsafe {
                     ptr::read_unaligned(ptr::from_ref(storage).cast::<libc::sockaddr_in6>())
                 };
-                Ok(SocketAddr::new(
-                    IpAddr::V6(Ipv6Addr::from(address.sin6_addr.s6_addr)),
+                Ok(std::net::SocketAddrV6::new(
+                    Ipv6Addr::from(address.sin6_addr.s6_addr),
                     u16::from_be(address.sin6_port),
-                ))
+                    u32::from_be(address.sin6_flowinfo),
+                    address.sin6_scope_id,
+                )
+                .into())
             }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,

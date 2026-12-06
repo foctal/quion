@@ -189,6 +189,29 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn batch_reports_successful_prefix_before_a_send_error() {
+        let sender = UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let transmit = Transmit {
+            destination: receiver.local_addr().unwrap(),
+            source: None,
+            ecn: None,
+            contents: vec![1],
+            segment_size: None,
+            send_at: None,
+        };
+        let mut batch = BatchSend::default();
+        batch.push(transmit.clone());
+        batch.push(Transmit {
+            contents: vec![0; 70_000],
+            ..transmit
+        });
+        assert_eq!(sender.send_batch(&batch).unwrap(), 1);
+        assert!(sender.send(batch.iter().nth(1).unwrap()).is_err());
+    }
+
     #[cfg(all(target_os = "linux", feature = "gso", feature = "gro"))]
     #[test]
     fn linux_gso_send_and_gro_receive_roundtrip_segments() {
@@ -208,7 +231,7 @@ mod tests {
 
         let mut recv = BatchRecv::default();
         for _ in 0..100 {
-            if receiver.recv_batch(&mut recv, 8, 64).unwrap() == 3 {
+            if receiver.recv_batch(&mut recv, 8, 4).unwrap() == 3 {
                 break;
             }
             std::thread::yield_now();

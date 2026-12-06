@@ -4,10 +4,15 @@ use std::collections::VecDeque;
 
 use crate::{RecvMeta, Transmit};
 
+// Cache one typical I/O batch. Larger batches still process every datagram.
+const MAX_CACHED_BUFFERS: usize = 32;
+
 #[derive(Debug)]
 pub struct BatchRecv {
     pub(crate) packets: VecDeque<(Vec<u8>, RecvMeta)>,
     pub(crate) reusable_buffers: Vec<Vec<u8>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) gro_buffers: Vec<Vec<u8>>,
     next_receive_capacity: usize,
 }
 
@@ -16,6 +21,8 @@ impl Default for BatchRecv {
         Self {
             packets: VecDeque::new(),
             reusable_buffers: Vec::new(),
+            #[cfg(target_os = "linux")]
+            gro_buffers: Vec::new(),
             next_receive_capacity: 1,
         }
     }
@@ -28,7 +35,9 @@ impl BatchRecv {
 
     pub fn clear(&mut self) {
         for (bytes, _) in self.packets.drain(..) {
-            self.reusable_buffers.push(bytes);
+            if self.reusable_buffers.len() < MAX_CACHED_BUFFERS {
+                self.reusable_buffers.push(bytes);
+            }
         }
     }
 
@@ -63,7 +72,9 @@ impl BatchRecv {
     }
 
     pub(crate) fn recycle_buffer(&mut self, buffer: Vec<u8>) {
-        self.reusable_buffers.push(buffer);
+        if self.reusable_buffers.len() < MAX_CACHED_BUFFERS {
+            self.reusable_buffers.push(buffer);
+        }
     }
 
     pub(crate) fn push_received(&mut self, bytes: Vec<u8>, meta: RecvMeta) -> usize {
@@ -76,14 +87,34 @@ impl BatchRecv {
             return 1;
         };
 
-        let segment_count = received_len.div_ceil(segment_size);
-        for segment in bytes[..received_len].chunks(segment_size) {
-            let mut segment_meta = meta.clone();
-            segment_meta.len = segment.len();
-            self.push(segment.to_vec(), segment_meta);
-        }
+        let segment_count =
+            self.copy_segments(&bytes[..received_len], &meta, segment_size, usize::MAX);
         self.recycle_buffer(bytes);
         segment_count
+    }
+
+    pub(crate) fn copy_segments(
+        &mut self,
+        bytes: &[u8],
+        meta: &RecvMeta,
+        stride: usize,
+        limit: usize,
+    ) -> usize {
+        if bytes.is_empty() {
+            let mut empty = meta.clone();
+            empty.len = 0;
+            self.push(Vec::new(), empty);
+            return 1;
+        }
+        for segment in bytes.chunks(stride) {
+            let mut segment_meta = meta.clone();
+            segment_meta.len = segment.len().min(limit);
+            let mut buffer = self.reusable_buffers.pop().unwrap_or_default();
+            buffer.clear();
+            buffer.extend_from_slice(&segment[..segment_meta.len]);
+            self.push(buffer, segment_meta);
+        }
+        bytes.len().div_ceil(stride)
     }
 
     pub(crate) fn adaptive_receive_capacity(&self, maximum: usize) -> usize {
@@ -123,7 +154,9 @@ impl BatchSend {
     pub fn clear(&mut self) {
         for mut transmit in self.transmits.drain(..) {
             transmit.contents.clear();
-            self.reusable_payloads.push(transmit.contents);
+            if self.reusable_payloads.len() < MAX_CACHED_BUFFERS {
+                self.reusable_payloads.push(transmit.contents);
+            }
         }
     }
 
@@ -164,7 +197,9 @@ impl BatchSend {
     /// Returns an externally drained payload to this batch's reuse pool.
     pub fn recycle_payload_buffer(&mut self, mut payload: Vec<u8>) {
         payload.clear();
-        self.reusable_payloads.push(payload);
+        if self.reusable_payloads.len() < MAX_CACHED_BUFFERS {
+            self.reusable_payloads.push(payload);
+        }
     }
 }
 
@@ -245,6 +280,40 @@ mod tests {
                 (b"ij".to_vec(), 2)
             ]
         );
+    }
+
+    #[test]
+    fn recycling_fresh_buffers_stays_bounded() {
+        let mut recv = BatchRecv::default();
+        let mut send = BatchSend::default();
+        let remote = "127.0.0.1:4433".parse().unwrap();
+        for _ in 0..2 * MAX_CACHED_BUFFERS {
+            recv.push_received(
+                vec![0; 16],
+                RecvMeta {
+                    local: None,
+                    remote,
+                    interface: None,
+                    ecn: None,
+                    segment_size: Some(4),
+                    len: 16,
+                },
+            );
+            recv.clear();
+            recv.recycle(vec![0; 16]);
+            send.push(Transmit {
+                destination: remote,
+                source: None,
+                ecn: None,
+                contents: vec![0; 16],
+                segment_size: None,
+                send_at: None,
+            });
+            send.clear();
+            send.recycle_payload_buffer(vec![0; 16]);
+        }
+        assert!(recv.reusable_buffers.len() <= MAX_CACHED_BUFFERS);
+        assert!(send.reusable_payloads.len() <= MAX_CACHED_BUFFERS);
     }
 
     #[test]
