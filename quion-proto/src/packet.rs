@@ -126,7 +126,7 @@ impl Header {
         let packet_number_len = usize::from(first & 0x03) + 1;
         let (token, length) = match ty {
             PacketType::Initial => {
-                let token_len = r.get_var()?.into_inner() as usize;
+                let token_len = r.get_var()?.as_length()?;
                 let token = r.get_bytes(token_len)?.to_vec();
                 let length = r.get_var()?;
                 (token, Some(length))

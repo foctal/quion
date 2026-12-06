@@ -71,8 +71,8 @@ impl InitialKeys {
         let server_initial_secret = hkdf_expand_label(&initial_secret, b"server in", 32)?;
 
         Ok(Self {
-            client: derive_packet_key(&client_initial_secret)?,
-            server: derive_packet_key(&server_initial_secret)?,
+            client: derive_packet_key(version, &client_initial_secret)?,
+            server: derive_packet_key(version, &server_initial_secret)?,
         })
     }
 }
@@ -85,13 +85,18 @@ fn initial_salt(version: u32) -> Result<&'static [u8]> {
     }
 }
 
-fn derive_packet_key(secret: &[u8]) -> Result<PacketKey> {
+fn derive_packet_key(version: u32, secret: &[u8]) -> Result<PacketKey> {
+    let (key_label, iv_label, hp_label): (&[u8], &[u8], &[u8]) = if version == QUIC_VERSION_2 {
+        (b"quicv2 key", b"quicv2 iv", b"quicv2 hp")
+    } else {
+        (b"quic key", b"quic iv", b"quic hp")
+    };
     let prk = hkdf::Prk::new_less_safe(hkdf::HKDF_SHA256, secret);
-    let key = array_from_vec(hkdf_expand_label(&prk, b"quic key", AES_128_KEY_LEN)?)?;
-    let iv = array_from_vec(hkdf_expand_label(&prk, b"quic iv", QUIC_IV_LEN)?)?;
+    let key = array_from_vec(hkdf_expand_label(&prk, key_label, AES_128_KEY_LEN)?)?;
+    let iv = array_from_vec(hkdf_expand_label(&prk, iv_label, QUIC_IV_LEN)?)?;
     let header_protection_key = array_from_vec(hkdf_expand_label(
         &prk,
-        b"quic hp",
+        hp_label,
         HEADER_PROTECTION_KEY_LEN,
     )?)?;
 
@@ -282,7 +287,10 @@ impl InitialPacketProtector {
         let Header::Long(ref long) = header else {
             return Err(CodecError::MalformedPacket);
         };
-        let length = long.length.ok_or(CodecError::MalformedPacket)?.into_inner() as usize;
+        let length = long
+            .length
+            .ok_or(CodecError::MalformedPacket)?
+            .as_length()?;
         if length < packet_number_len {
             return Err(CodecError::MalformedPacket);
         }
@@ -421,7 +429,7 @@ fn long_header_packet_number_offset(packet: &[u8]) -> Result<usize> {
     let ty_bits = first & 0x30;
     match ty_bits {
         0x00 => {
-            let token_len = r.get_var()?.into_inner() as usize;
+            let token_len = r.get_var()?.as_length()?;
             r.get_bytes(token_len)?;
             r.get_var()?;
             Ok(r.consumed())
@@ -468,6 +476,25 @@ mod tests {
         assert_eq!(
             keys.server.header_protection_key(),
             &hex_array("c206b8d9b9f0f37644430b490eeaa314")
+        );
+    }
+
+    #[test]
+    fn derives_rfc9369_initial_keys() {
+        let dcid = ConnectionId::from_slice(&hex("8394c8f03e515708")).unwrap();
+        let keys = InitialKeys::derive(QUIC_VERSION_2, &dcid).unwrap();
+        assert_eq!(
+            keys.client.key(),
+            &hex_array("8b1a0bc121284290a29e0971b5cd045d")
+        );
+        assert_eq!(keys.client.iv(), &hex_array("91f73e2351d8fa91660e909f"));
+        assert_eq!(
+            keys.client.header_protection_key(),
+            &hex_array("45b95e15235d6f45a6b19cbcb0294ba9")
+        );
+        assert_eq!(
+            keys.server.key(),
+            &hex_array("82db637861d55e1d011f19ea71d5d2a7")
         );
     }
 

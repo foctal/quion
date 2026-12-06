@@ -27,6 +27,10 @@ impl VarInt {
         }
     }
 
+    pub(crate) fn as_length(self) -> Result<usize> {
+        usize::try_from(self.0).map_err(|_| CodecError::UnexpectedEnd)
+    }
+
     pub fn encoded_len(self) -> usize {
         match self.0 {
             0..=63 => 1,
@@ -135,6 +139,15 @@ mod tests {
             assert_eq!(decoded, var);
             assert_eq!(consumed, encoded.len());
         }
+    }
+
+    #[test]
+    fn wire_lengths_fit_the_target_pointer_width() {
+        let length = VarInt::new(1 << 32).unwrap();
+        assert_eq!(
+            length.as_length(),
+            usize::try_from(1u64 << 32).map_err(|_| CodecError::UnexpectedEnd)
+        );
     }
 
     #[test]

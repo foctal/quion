@@ -150,7 +150,7 @@ impl TransportParameters {
                 ));
             }
             let id = r.get_var()?.into_inner();
-            let len = r.get_var()?.into_inner() as usize;
+            let len = r.get_var()?.as_length()?;
             let value = r.get_bytes(len)?.to_vec();
             if values.insert(id, value).is_some() {
                 return Err(CodecError::DuplicateTransportParameter(id));
