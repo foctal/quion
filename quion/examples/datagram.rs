@@ -4,44 +4,29 @@
     feature = "datagram"
 ))]
 
-use std::{
-    error::Error,
-    fs,
-    path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{error::Error, time::Duration};
 
 use quion::{ClientConfig, Endpoint, ServerConfig, TransportConfig, VarInt};
 
-fn write_test_cert_materials() -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let base = std::env::temp_dir().join(format!(
-        "quion-example-datagram-{}-{stamp}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&base)?;
-    let cert_path = base.join("cert.pem");
-    let key_path = base.join("key.pem");
-    fs::write(&cert_path, cert.pem())?;
-    fs::write(&key_path, signing_key.serialize_pem())?;
-    Ok((cert_path, key_path))
-}
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let (cert_path, key_path) = write_test_cert_materials()?;
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.der().clone())?;
 
     let mut transport = TransportConfig::default();
     transport.set_max_datagram_frame_size(Some(VarInt::from_u32(1200)));
 
     let client_config = ClientConfig::builder()
-        .with_root_certificates_from_pem_file(&cert_path)?
+        .with_root_certificates(roots)?
         .with_transport_config(transport.clone())
         .build();
     let server_config = ServerConfig::builder()
-        .with_single_cert_from_pem_files(&cert_path, &key_path)?
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+        )?
         .with_transport_config(transport)
         .build()?;
 
@@ -58,7 +43,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let payload = connection.read_datagram().await?;
             println!("server received: {}", String::from_utf8_lossy(&payload));
             connection.send_datagram(b"pong")?;
-            connection.close(VarInt::ZERO, b"done");
             Ok::<(), Box<dyn Error + Send + Sync>>(())
         })
     };

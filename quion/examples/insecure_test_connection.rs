@@ -3,40 +3,21 @@
     any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
 ))]
 
-use std::{error::Error, fs, path::Path};
+use std::error::Error;
 
 use quion::{ClientConfig, Endpoint, ServerConfig, VarInt};
 
-fn ensure_example_certificates(cert_path: &Path, key_path: &Path) -> Result<(), Box<dyn Error>> {
-    if cert_path.exists() && key_path.exists() {
-        return Ok(());
-    }
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
-    if let Some(parent) = cert_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    if let Some(parent) = key_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(cert_path, cert.pem())?;
-    fs::write(key_path, signing_key.serialize_pem())?;
-    Ok(())
-}
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let cert_path = Path::new("quion-insecure-test-cert.pem");
-    let key_path = Path::new("quion-insecure-test-key.pem");
-    ensure_example_certificates(cert_path, key_path)?;
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
 
     let server_endpoint = Endpoint::server(
         ServerConfig::builder()
-            .with_single_cert_from_pem_files(cert_path, key_path)?
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+            )?
             .build()?,
         "127.0.0.1:0".parse()?,
     )?;
@@ -52,7 +33,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let (mut send, _) = connection.open_bi().await?;
             send.write_all(&payload).await?;
             send.finish()?;
-            connection.close(VarInt::ZERO, b"done");
             Ok::<(), Box<dyn Error + Send + Sync>>(())
         })
     };
