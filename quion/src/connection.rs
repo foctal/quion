@@ -1,3 +1,4 @@
+use event_listener::{Event, EventListener};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
@@ -20,11 +21,15 @@ use tokio::sync::Notify;
 use quion_proto::{
     VarInt,
     config::TransportConfig as ProtoTransportConfig,
-    connection::{ConnectionEvent, Effects, StreamSchedulerConfig},
-    ecn::EcnCodepoint,
+    connection::{ConnectionEvent, Effects},
     streams::{StreamId, StreamInitiator, StreamLimitKind},
     transport_error::TransportErrorCode,
-    transport_parameters::{TransportParameters, ids as transport_parameter_ids},
+    transport_parameters::TransportParameters,
+};
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+use quion_proto::{
+    connection::StreamSchedulerConfig, ecn::EcnCodepoint,
+    transport_parameters::ids as transport_parameter_ids,
 };
 use tracing::{debug, trace, trace_span};
 
@@ -42,6 +47,7 @@ const MAX_ROUTED_DATAGRAM_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 const BTREE_ENTRY_BOOKKEEPING_BYTES: usize = 3 * std::mem::size_of::<usize>();
 const TRANSPORT_CLOSE_METADATA_RESERVATION_BYTES: usize = 256;
 
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 fn stateless_reset_candidate(packet: &[u8]) -> Option<[u8; 16]> {
     if packet.len() < 21 || packet[0] & 0xc0 != 0x40 {
         return None;
@@ -94,10 +100,12 @@ pub struct ConnectionInner {
     local: SocketAddr,
     remote: SocketAddr,
     path_state: Mutex<ConnectionPathState>,
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     created_at: web_time::Instant,
     proto: Arc<Mutex<quion_proto::connection::Connection>>,
     local_transport_config: ProtoTransportConfig,
     peer_transport_parameters: Mutex<Option<TransportParameters>>,
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     initial_peer_stateless_reset_token: Mutex<Option<[u8; 16]>>,
     peer_stateless_reset_token: Mutex<Option<[u8; 16]>>,
     initial_peer_connection_id: Mutex<Option<quion_proto::cid::ConnectionId>>,
@@ -123,18 +131,19 @@ pub struct ConnectionInner {
     connection_id_memory: ProtocolMemoryTracker,
     connection_id_memory_update: Mutex<()>,
     routed_datagrams: Mutex<VecDeque<RoutedDatagram>>,
-    datagram_state: Arc<Mutex<DatagramState>>,
+    datagram_state: Arc<Event>,
     qlog: SharedQlogState,
     stream_wakers: Arc<Mutex<StreamWakers>>,
     stream_write_state: Arc<Mutex<StreamWriteState>>,
     stream_stop_state: Arc<Mutex<StreamStopState>>,
     stream_reset_state: Arc<Mutex<StreamResetState>>,
-    accept_wakers: Arc<Mutex<AcceptWakers>>,
+    accept_wakers: Arc<StreamEvents>,
     next_bidi_stream: Mutex<u64>,
     next_uni_stream: Mutex<u64>,
     peer_stream_limits: Mutex<PeerStreamLimits>,
-    open_stream_wakers: Mutex<OpenStreamWakers>,
+    open_stream_wakers: StreamEvents,
     local_initiator: StreamInitiator,
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     runtime_driven: Mutex<bool>,
     #[cfg(all(
         feature = "runtime-tokio",
@@ -230,6 +239,7 @@ struct ConnectionPathState {
     active: PathCounters,
     candidate: Option<(SocketAddr, PathCounters)>,
     previous: VecDeque<(SocketAddr, PathCounters)>,
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     responses: std::collections::BTreeMap<[u8; 8], SocketAddr>,
     peer_address_changes: u64,
 }
@@ -241,6 +251,7 @@ impl ConnectionPathState {
             active: PathCounters::default(),
             candidate: None,
             previous: VecDeque::new(),
+            #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             responses: std::collections::BTreeMap::new(),
             peer_address_changes: 0,
         }
@@ -254,6 +265,7 @@ struct PeerStreamLimits {
 }
 
 impl Connection {
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn is_same_connection(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.proto, &other.proto)
     }
@@ -317,6 +329,7 @@ impl Connection {
         )
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn server_with_qlog(
         local: SocketAddr,
         remote: SocketAddr,
@@ -334,6 +347,7 @@ impl Connection {
         )
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn install_server_proto(&self, mut proto: quion_proto::connection::Connection) {
         self.configure_proto_for_runtime(&mut proto);
         *self
@@ -342,17 +356,14 @@ impl Connection {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = proto;
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn finish_client_handshake(&self, reservation: EndpointMemoryReservation) -> bool {
         let payload_bytes = self.with_proto(|proto| proto.memory_stats().payload_bytes());
-        if !self
-            .protocol_memory
+        self.protocol_memory
             .reconcile_with_reservation(reservation, payload_bytes)
-        {
-            return false;
-        }
-        true
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn with_proto<R>(
         &self,
         operation: impl FnOnce(&quion_proto::connection::Connection) -> R,
@@ -364,6 +375,11 @@ impl Connection {
         operation(&proto)
     }
 
+    #[cfg(any(
+        all(test, feature = "zero-rtt"),
+        feature = "rustls-ring",
+        feature = "rustls-aws-lc-rs"
+    ))]
     pub(crate) fn with_proto_mut<R>(
         &self,
         operation: impl FnOnce(&mut quion_proto::connection::Connection) -> R,
@@ -375,6 +391,7 @@ impl Connection {
         operation(&mut proto)
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn reset_proto_for_handshake(&self) {
         self.with_proto_mut(|proto| {
             *proto = quion_proto::connection::Connection::new();
@@ -382,6 +399,7 @@ impl Connection {
         });
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn configure_proto_for_runtime(&self, proto: &mut quion_proto::connection::Connection) {
         Self::configure_proto_for_transport(
             proto,
@@ -390,6 +408,7 @@ impl Connection {
         );
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn configure_proto_for_transport(
         proto: &mut quion_proto::connection::Connection,
         local_initiator: StreamInitiator,
@@ -496,10 +515,12 @@ impl Connection {
                 local,
                 remote,
                 path_state: Mutex::new(ConnectionPathState::new(remote)),
+                #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
                 created_at: web_time::Instant::now(),
                 proto: Arc::new(Mutex::new(proto)),
                 local_transport_config: transport_config,
                 peer_transport_parameters: Mutex::new(None),
+                #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
                 initial_peer_stateless_reset_token: Mutex::new(None),
                 peer_stateless_reset_token: Mutex::new(None),
                 initial_peer_connection_id: Mutex::new(None),
@@ -525,13 +546,13 @@ impl Connection {
                 connection_id_memory: ProtocolMemoryTracker::default(),
                 connection_id_memory_update: Mutex::new(()),
                 routed_datagrams: Mutex::new(VecDeque::new()),
-                datagram_state: Arc::new(Mutex::new(DatagramState::default())),
+                datagram_state: Arc::default(),
                 qlog,
                 stream_wakers: Arc::new(Mutex::new(StreamWakers::default())),
                 stream_write_state: Arc::new(Mutex::new(StreamWriteState::default())),
                 stream_stop_state: Arc::new(Mutex::new(StreamStopState::default())),
                 stream_reset_state: Arc::new(Mutex::new(StreamResetState::default())),
-                accept_wakers: Arc::new(Mutex::new(AcceptWakers::default())),
+                accept_wakers: Arc::default(),
                 next_bidi_stream: Mutex::new(match local_initiator {
                     StreamInitiator::Client => 0,
                     StreamInitiator::Server => 1,
@@ -541,8 +562,9 @@ impl Connection {
                     StreamInitiator::Server => 3,
                 }),
                 peer_stream_limits: Mutex::new(PeerStreamLimits::default()),
-                open_stream_wakers: Mutex::new(OpenStreamWakers::default()),
+                open_stream_wakers: StreamEvents::default(),
                 local_initiator,
+                #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
                 runtime_driven: Mutex::new(false),
                 #[cfg(all(
                     feature = "runtime-tokio",
@@ -578,6 +600,7 @@ impl Connection {
         true
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn reserve_endpoint_memory_budget(
         &self,
         budget: Arc<EndpointMemoryBudget>,
@@ -596,6 +619,7 @@ impl Connection {
         true
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn adopt_endpoint_memory_reservation(
         &self,
         reservation: EndpointMemoryReservation,
@@ -628,6 +652,7 @@ impl Connection {
         )
         .entered();
         OpenUni {
+            listener: None,
             connection: self.clone(),
         }
     }
@@ -642,6 +667,7 @@ impl Connection {
         )
         .entered();
         OpenBi {
+            listener: None,
             connection: self.clone(),
         }
     }
@@ -649,6 +675,7 @@ impl Connection {
     /// Waits for the next peer-initiated unidirectional stream.
     pub fn accept_uni(&self) -> AcceptUni {
         AcceptUni {
+            listener: None,
             proto: self.proto.clone(),
             accept_wakers: self.accept_wakers.clone(),
             closed_state: self.closed_state.clone(),
@@ -672,6 +699,7 @@ impl Connection {
     /// Waits for the next peer-initiated bidirectional stream.
     pub fn accept_bi(&self) -> AcceptBi {
         AcceptBi {
+            listener: None,
             proto: self.proto.clone(),
             accept_wakers: self.accept_wakers.clone(),
             closed_state: self.closed_state.clone(),
@@ -782,10 +810,7 @@ impl Connection {
     /// Waits for the next received DATAGRAM payload.
     pub fn read_datagram(&self) -> ReadDatagram {
         ReadDatagram {
-            proto: self.proto.clone(),
-            datagram_state: self.datagram_state.clone(),
-            closed_state: self.closed_state.clone(),
-            protocol_memory: self.protocol_memory.clone(),
+            inner: self.read_datagram_bytes(),
         }
     }
 
@@ -793,6 +818,7 @@ impl Connection {
     /// immutable storage.
     pub fn read_datagram_bytes(&self) -> ReadDatagramBytes {
         ReadDatagramBytes {
+            listener: None,
             proto: self.proto.clone(),
             datagram_state: self.datagram_state.clone(),
             closed_state: self.closed_state.clone(),
@@ -900,6 +926,7 @@ impl Connection {
         self.pump_qlog_events();
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn abort_with_runtime_error(&self, error: ConnectionError) {
         self.abort_with_error(error);
         self.routed_datagrams
@@ -945,6 +972,7 @@ impl Connection {
     /// Returns a future that resolves with the terminal connection reason.
     pub fn closed(&self) -> Closed {
         Closed {
+            listener: None,
             closed_state: self.closed_state.clone(),
         }
     }
@@ -1253,6 +1281,7 @@ impl Connection {
             .map(|(remote, _)| remote)
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn transmit_destination(&self, path_probe: bool) -> SocketAddr {
         if path_probe {
             self.candidate_remote_address()
@@ -1262,6 +1291,7 @@ impl Connection {
         }
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn transmit_path_destination(&self, probe: bool, response: Option<[u8; 8]>) -> SocketAddr {
         if let Some(token) = response {
             let mut path = self.path_state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1270,6 +1300,7 @@ impl Connection {
         self.transmit_destination(probe)
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn record_path_sent_batch(&self, remote: SocketAddr, packets: u64, bytes: usize) {
         let mut state = self
             .path_state
@@ -1361,6 +1392,7 @@ impl Connection {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn set_peer_stream_limits(&self, transport: NegotiatedTransport) {
         let mut limits = self
             .peer_stream_limits
@@ -1390,10 +1422,7 @@ impl Connection {
         let increased = *limit > previous;
         drop(limits);
         if increased {
-            self.open_stream_wakers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .wake(kind);
+            self.open_stream_wakers.for_kind(kind).notify(usize::MAX);
         }
     }
 
@@ -1408,6 +1437,7 @@ impl Connection {
         }
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn mark_established(&self, peer_transport_parameters: TransportParameters) {
         let _span = trace_span!(
             "quion.connection",
@@ -1533,6 +1563,7 @@ impl Connection {
         self.pump_qlog_events();
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn prepare_proto_for_establishment(
         &self,
         proto: &mut quion_proto::connection::Connection,
@@ -1624,7 +1655,10 @@ impl Connection {
         );
     }
 
-    #[cfg(feature = "zero-rtt")]
+    #[cfg(all(
+        feature = "zero-rtt",
+        any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+    ))]
     pub(crate) fn prepare_for_zero_rtt(
         &self,
         cached_peer_transport_parameters: &TransportParameters,
@@ -1661,6 +1695,7 @@ impl Connection {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(negotiated_transport);
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn set_peer_security_context(
         &self,
         peer_certificates: Option<Vec<Vec<u8>>>,
@@ -1807,6 +1842,7 @@ impl Connection {
             .reconcile(self.connection_id_memory_bytes_unlocked());
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn register_initial_peer_connection_id(
         &self,
         connection_id: quion_proto::cid::ConnectionId,
@@ -1867,6 +1903,7 @@ impl Connection {
         configured
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn advertise_local_connection_id(
         &self,
         sequence: u64,
@@ -1913,6 +1950,7 @@ impl Connection {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = token;
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn mark_runtime_driven(&self) {
         *self
             .runtime_driven
@@ -1921,7 +1959,7 @@ impl Connection {
         self.notify_runtime_activity();
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")))]
     pub(crate) fn is_runtime_driven(&self) -> bool {
         *self
             .runtime_driven
@@ -1934,6 +1972,7 @@ impl Connection {
         self.enqueue_routed_datagram_inner(RoutedDatagram::new(meta, contents), None);
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn enqueue_recycled_routed_datagram_with_budget(
         &self,
         meta: quion_udp::RecvMeta,
@@ -1949,6 +1988,7 @@ impl Connection {
         self.enqueue_routed_datagram_inner(datagram, None)
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn enqueue_owned_routed_datagram_with_budget(
         &self,
         meta: quion_udp::RecvMeta,
@@ -2020,6 +2060,7 @@ impl Connection {
         true
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn pop_routed_datagram(&self) -> Option<RoutedDatagram> {
         let mut datagrams = self
             .routed_datagrams
@@ -2527,6 +2568,7 @@ impl Connection {
         Ok(receive_state)
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn note_authenticated_path(
         &self,
         remote: SocketAddr,
@@ -2654,6 +2696,7 @@ impl Connection {
         )
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn matches_stateless_reset(&self, packet: &[u8]) -> bool {
         let Some(candidate) = stateless_reset_candidate(packet) else {
             return false;
@@ -2661,6 +2704,7 @@ impl Connection {
         self.matches_stateless_reset_candidate(&candidate)
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn matches_stateless_reset_candidate(&self, candidate: &[u8; 16]) -> bool {
         if self
             .peer_stateless_reset_token
@@ -2860,6 +2904,7 @@ impl Connection {
         self.set_peer_stateless_reset_token(Some(token));
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn active_peer_connection_id(&self) -> Option<quion_proto::cid::ConnectionId> {
         let active_sequence = *self
             .active_peer_connection_id
@@ -2876,6 +2921,7 @@ impl Connection {
         })
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn take_active_peer_connection_id_update(
         &self,
     ) -> Option<quion_proto::cid::ConnectionId> {
@@ -2888,6 +2934,7 @@ impl Connection {
         self.active_peer_connection_id()
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn drain_retired_local_connection_ids(&self) -> Vec<quion_proto::cid::ConnectionId> {
         if !self
             .retired_local_connection_id_pending
@@ -3029,11 +3076,12 @@ impl Connection {
 
     #[allow(dead_code)]
     pub(crate) fn wake_accept_streams(&self, stream_id: StreamId) {
-        let mut wakers = self
-            .accept_wakers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        wakers.wake(stream_id);
+        let kind = if is_unidirectional(stream_id) {
+            StreamKind::Uni
+        } else {
+            StreamKind::Bi
+        };
+        self.accept_wakers.for_kind(kind).notify(usize::MAX);
     }
 
     pub(crate) fn handle_effects(&self, effects: &Effects) {
@@ -3218,6 +3266,7 @@ impl Connection {
         }
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn record_activity(&self, now: web_time::Instant) {
         self.proto
             .lock()
@@ -3230,6 +3279,7 @@ impl Connection {
         timeout_state.last_activity = Some(now);
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn idle_deadline(&self) -> Option<web_time::Instant> {
         let proto = self.proto.lock().unwrap_or_else(|p| p.into_inner());
         let floor = proto.idle_timeout_floor();
@@ -3241,6 +3291,7 @@ impl Connection {
         base.checked_add(state.idle_timeout?.max(floor))
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn keep_alive_deadline(&self) -> Option<web_time::Instant> {
         if !self.is_established() || self.is_closed() {
             return None;
@@ -3273,6 +3324,7 @@ impl Connection {
             .clone()
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn should_ignore_incoming(&self) -> bool {
         self.closed_error().is_some()
     }
@@ -3315,23 +3367,15 @@ impl Connection {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.error.is_none() {
             state.error = Some(error);
-            if let Some(waker) = state.waker.take() {
-                waker.wake();
-            }
+            state.changed.notify(usize::MAX);
             drop(state);
             self.wake_datagram_reader();
             self.wake_all_stream_readers();
             self.wake_all_stream_writers();
             self.wake_all_stream_stopped();
             self.wake_all_stream_reset();
-            self.accept_wakers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .wake_all();
-            self.open_stream_wakers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .wake_all();
+            self.accept_wakers.notify_all();
+            self.open_stream_wakers.notify_all();
             self.notify_runtime_activity();
         }
     }
@@ -3343,23 +3387,15 @@ impl Connection {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.error.is_none() {
             state.error = Some(error);
-            if let Some(waker) = state.waker.take() {
-                waker.wake();
-            }
+            state.changed.notify(usize::MAX);
             drop(state);
             self.wake_datagram_reader();
             self.wake_all_stream_readers();
             self.wake_all_stream_writers();
             self.wake_all_stream_stopped();
             self.wake_all_stream_reset();
-            self.accept_wakers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .wake_all();
-            self.open_stream_wakers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .wake_all();
+            self.accept_wakers.notify_all();
+            self.open_stream_wakers.notify_all();
             self.notify_runtime_activity();
         }
     }
@@ -3454,15 +3490,7 @@ impl Connection {
     }
 
     fn wake_datagram_reader(&self) {
-        if let Some(waker) = self
-            .datagram_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .read_waker
-            .take()
-        {
-            waker.wake();
-        }
+        self.datagram_state.notify(usize::MAX);
     }
 
     fn wake_stream_reader(&self, stream_id: StreamId) {
@@ -3848,6 +3876,7 @@ enum LocalConnectionIdRetirement {
     ZeroLengthConnectionId,
 }
 
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 fn transport_parameters_qlog_event(
     owner: &'static str,
     params: &TransportParameters,
@@ -3886,6 +3915,7 @@ fn transport_parameters_qlog_event(
     }
 }
 
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 fn transport_param_value(params: &TransportParameters, id: u64) -> Option<u64> {
     params.get_var(id).ok().flatten().map(VarInt::into_inner)
 }
@@ -3927,6 +3957,7 @@ pub struct NegotiatedTransport {
 }
 
 impl NegotiatedTransport {
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn from_peer_parameters(params: &TransportParameters) -> quion_proto::Result<Self> {
         Ok(Self {
             max_idle_timeout: params.get_var(transport_parameter_ids::MAX_IDLE_TIMEOUT)?,
@@ -3988,6 +4019,7 @@ impl RoutedDatagram {
         }
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn copy_with_budget(
         meta: quion_udp::RecvMeta,
         contents: &[u8],
@@ -3996,6 +4028,7 @@ impl RoutedDatagram {
         Self::copy_with_budget_or_reuse(meta, contents, budget, None)
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn copy_with_budget_or_reuse(
         meta: quion_udp::RecvMeta,
         contents: &[u8],
@@ -4013,6 +4046,7 @@ impl RoutedDatagram {
         Self::with_budget(meta, contents.to_vec(), budget)
     }
 
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) fn with_budget(
         meta: quion_udp::RecvMeta,
         contents: Vec<u8>,
@@ -4088,10 +4122,12 @@ pub(crate) struct EndpointMemoryReservation {
 }
 
 impl EndpointMemoryReservation {
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     pub(crate) const fn bytes(&self) -> usize {
         self.bytes
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn resize(&mut self, new_bytes: usize) -> bool {
         if new_bytes > self.bytes {
             let additional = new_bytes - self.bytes;
@@ -4152,6 +4188,7 @@ impl ProtocolMemoryTracker {
         true
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn attach_reservation(
         &self,
         mut reservation: EndpointMemoryReservation,
@@ -4193,6 +4230,7 @@ impl ProtocolMemoryTracker {
             .is_some_and(|growth| growth.commit(actual_bytes))
     }
 
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn reconcile_with_reservation(
         &self,
         mut reservation: EndpointMemoryReservation,
@@ -4325,11 +4363,6 @@ impl Drop for RoutedDatagramMemoryReservation {
             Some(used.saturating_sub(self.bytes))
         });
     }
-}
-
-#[derive(Debug, Default)]
-struct DatagramState {
-    read_waker: Option<Waker>,
 }
 
 #[derive(Debug, Default)]
@@ -4519,70 +4552,24 @@ impl StreamResetState {
 
 /// Future returned by [`Connection::read_datagram`].
 pub struct ReadDatagram {
-    proto: Arc<Mutex<quion_proto::connection::Connection>>,
-    datagram_state: Arc<Mutex<DatagramState>>,
-    closed_state: Arc<Mutex<ClosedState>>,
-    protocol_memory: Arc<ProtocolMemoryTracker>,
+    inner: ReadDatagramBytes,
 }
 
 impl Future for ReadDatagram {
     type Output = Result<Vec<u8>, ConnectionError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if let Some(error) = self
-            .closed_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .error
-            .clone()
-        {
-            return Poll::Ready(Err(error));
-        }
-
-        let mut proto = self
-            .proto
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(datagram) = proto.read_datagram() {
-            self.protocol_memory
-                .reconcile(proto.memory_stats().payload_bytes());
-            return Poll::Ready(Ok(datagram));
-        }
-        drop(proto);
-
-        let mut datagram_state = self
-            .datagram_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !datagram_state
-            .read_waker
-            .as_ref()
-            .is_some_and(|registered| registered.will_wake(cx.waker()))
-        {
-            datagram_state.read_waker = Some(cx.waker().clone());
-        }
-        drop(datagram_state);
-
-        // Close the race between the empty-queue check and waker
-        // registration. A datagram arriving in that interval had no waiter
-        // to wake, so inspect the queue once more after publishing the waker.
-        let mut proto = self
-            .proto
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(datagram) = proto.read_datagram() {
-            self.protocol_memory
-                .reconcile(proto.memory_stats().payload_bytes());
-            return Poll::Ready(Ok(datagram));
-        }
-        Poll::Pending
+        Pin::new(&mut self.get_mut().inner)
+            .poll(cx)
+            .map(|result| result.map(|bytes| bytes.to_vec()))
     }
 }
 
 /// Future returned by [`Connection::read_datagram_bytes`].
 pub struct ReadDatagramBytes {
+    listener: Option<EventListener>,
     proto: Arc<Mutex<quion_proto::connection::Connection>>,
-    datagram_state: Arc<Mutex<DatagramState>>,
+    datagram_state: Arc<Event>,
     closed_state: Arc<Mutex<ClosedState>>,
     protocol_memory: Arc<ProtocolMemoryTracker>,
 }
@@ -4591,52 +4578,30 @@ impl Future for ReadDatagramBytes {
     type Output = Result<bytes::Bytes, ConnectionError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if let Some(error) = self
-            .closed_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .error
-            .clone()
-        {
-            return Poll::Ready(Err(error));
-        }
-
-        let mut proto = self
-            .proto
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(datagram) = proto.read_datagram_bytes() {
-            self.protocol_memory
-                .reconcile(proto.memory_stats().payload_bytes());
-            return Poll::Ready(Ok(datagram));
-        }
-        drop(proto);
-
-        let mut datagram_state = self
-            .datagram_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !datagram_state
-            .read_waker
-            .as_ref()
-            .is_some_and(|registered| registered.will_wake(cx.waker()))
-        {
-            datagram_state.read_waker = Some(cx.waker().clone());
-        }
-        drop(datagram_state);
-
-        // Close the race between the empty-queue check and waker
-        // registration.
-        let mut proto = self
-            .proto
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(datagram) = proto.read_datagram_bytes() {
-            self.protocol_memory
-                .reconcile(proto.memory_stats().payload_bytes());
-            return Poll::Ready(Ok(datagram));
-        }
-        Poll::Pending
+        let this = self.get_mut();
+        poll_wait(
+            &mut this.listener,
+            cx,
+            || this.datagram_state.listen(),
+            || {
+                if let Some(error) = this
+                    .closed_state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .error
+                    .clone()
+                {
+                    return Poll::Ready(Err(error));
+                }
+                let mut proto = this.proto.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(datagram) = proto.read_datagram_bytes() {
+                    this.protocol_memory
+                        .reconcile(proto.memory_stats().payload_bytes());
+                    return Poll::Ready(Ok(datagram));
+                }
+                Poll::Pending
+            },
+        )
     }
 }
 
@@ -4651,8 +4616,10 @@ fn map_proto_error(error: quion_proto::CodecError) -> ConnectionError {
 /// Allow room for a short-header packet number, a maximum-length connection
 /// ID, AEAD tag, and STREAM-frame metadata inside the peer's UDP payload
 /// limit. QUIC requires this transport parameter to be at least 1,200 bytes.
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 const MAX_PACKET_OVERHEAD: usize = 64;
 
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 fn max_stream_frame_data(max_udp_payload_size: Option<VarInt>, initial_mtu: u16) -> usize {
     let max_udp_payload_size = max_udp_payload_size
         .unwrap_or(VarInt::from_u32(65_527))
@@ -4664,6 +4631,7 @@ fn max_stream_frame_data(max_udp_payload_size: Option<VarInt>, initial_mtu: u16)
         .max(1)
 }
 
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 fn peer_max_udp_payload_size(value: Option<VarInt>) -> u16 {
     value
         .unwrap_or(VarInt::from_u32(65_527))
@@ -4671,6 +4639,7 @@ fn peer_max_udp_payload_size(value: Option<VarInt>) -> u16 {
         .clamp(1_200, 65_527) as u16
 }
 
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 fn idle_timeout_from_transport(
     local: &ProtoTransportConfig,
     peer: &NegotiatedTransport,
@@ -4686,6 +4655,7 @@ fn idle_timeout_from_transport(
     (effective_ms > 0).then(|| Duration::from_millis(effective_ms))
 }
 
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 fn stateless_reset_token_from_transport_parameters(
     params: &TransportParameters,
 ) -> Option<[u8; 16]> {
@@ -4694,6 +4664,7 @@ fn stateless_reset_token_from_transport_parameters(
         .and_then(|value| value.try_into().ok())
 }
 
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 fn earlier_deadline(
     left: Option<web_time::Instant>,
     right: Option<web_time::Instant>,
@@ -4706,6 +4677,7 @@ fn earlier_deadline(
     }
 }
 
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 fn proto_to_udp_ecn(ecn: EcnCodepoint) -> quion_udp::EcnCodepoint {
     match ecn {
         EcnCodepoint::Ect0 => quion_udp::EcnCodepoint::Ect0,
@@ -4714,6 +4686,7 @@ fn proto_to_udp_ecn(ecn: EcnCodepoint) -> quion_udp::EcnCodepoint {
     }
 }
 
+#[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 pub(crate) fn udp_to_proto_ecn(ecn: quion_udp::EcnCodepoint) -> EcnCodepoint {
     match ecn {
         quion_udp::EcnCodepoint::Ect0 => EcnCodepoint::Ect0,
@@ -4723,79 +4696,45 @@ pub(crate) fn udp_to_proto_ecn(ecn: quion_udp::EcnCodepoint) -> EcnCodepoint {
 }
 
 #[derive(Debug, Default)]
-struct AcceptWakers {
-    uni: Option<Waker>,
-    bi: Option<Waker>,
+struct StreamEvents {
+    uni: Event,
+    bi: Event,
 }
 
-#[derive(Debug, Default)]
-struct OpenStreamWakers {
-    uni: Option<Waker>,
-    bi: Option<Waker>,
-}
-
-impl OpenStreamWakers {
-    fn register(&mut self, kind: StreamKind, waker: &Waker) {
-        let slot = match kind {
-            StreamKind::Uni => &mut self.uni,
-            StreamKind::Bi => &mut self.bi,
-        };
-        if !slot
-            .as_ref()
-            .is_some_and(|registered| registered.will_wake(waker))
-        {
-            *slot = Some(waker.clone());
+impl StreamEvents {
+    fn for_kind(&self, kind: StreamKind) -> &Event {
+        match kind {
+            StreamKind::Uni => &self.uni,
+            StreamKind::Bi => &self.bi,
         }
     }
 
-    fn wake(&mut self, kind: StreamKind) {
-        let slot = match kind {
-            StreamKind::Uni => &mut self.uni,
-            StreamKind::Bi => &mut self.bi,
-        };
-        if let Some(waker) = slot.take() {
-            waker.wake();
-        }
-    }
-
-    fn wake_all(&mut self) {
-        self.wake(StreamKind::Uni);
-        self.wake(StreamKind::Bi);
+    fn notify_all(&self) {
+        self.uni.notify(usize::MAX);
+        self.bi.notify(usize::MAX);
     }
 }
 
-impl AcceptWakers {
-    fn register(&mut self, stream_id_predicate: StreamKind, waker: &Waker) {
-        let slot = match stream_id_predicate {
-            StreamKind::Uni => &mut self.uni,
-            StreamKind::Bi => &mut self.bi,
-        };
-        if !slot
-            .as_ref()
-            .is_some_and(|registered| registered.will_wake(waker))
-        {
-            *slot = Some(waker.clone());
+/// Retry the state check after subscribing so a concurrent change cannot be missed.
+pub(crate) fn poll_wait<T>(
+    listener: &mut Option<EventListener>,
+    cx: &mut Context<'_>,
+    subscribe: impl Fn() -> EventListener,
+    mut check: impl FnMut() -> Poll<T>,
+) -> Poll<T> {
+    loop {
+        if let Poll::Ready(output) = check() {
+            *listener = None;
+            return Poll::Ready(output);
         }
-    }
-
-    #[allow(dead_code)]
-    fn wake(&mut self, stream_id: StreamId) {
-        let slot = if is_unidirectional(stream_id) {
-            &mut self.uni
-        } else {
-            &mut self.bi
-        };
-        if let Some(waker) = slot.take() {
-            waker.wake();
-        }
-    }
-
-    fn wake_all(&mut self) {
-        if let Some(waker) = self.uni.take() {
-            waker.wake();
-        }
-        if let Some(waker) = self.bi.take() {
-            waker.wake();
+        match listener {
+            Some(active) => {
+                if Pin::new(active).poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                *listener = None;
+            }
+            None => *listener = Some(subscribe()),
         }
     }
 }
@@ -4803,13 +4742,16 @@ impl AcceptWakers {
 #[derive(Debug, Default)]
 pub(crate) struct ClosedState {
     pub(crate) error: Option<ConnectionError>,
-    waker: Option<Waker>,
+    changed: Event,
 }
 
 #[derive(Debug, Default)]
 struct TimeoutState {
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     idle_timeout: Option<Duration>,
+    #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     last_activity: Option<web_time::Instant>,
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     last_keep_alive: Option<web_time::Instant>,
     shutdown_deadline: Option<web_time::Instant>,
 }
@@ -4817,6 +4759,7 @@ struct TimeoutState {
 #[derive(Debug)]
 /// Future returned by [`Connection::closed`].
 pub struct Closed {
+    listener: Option<EventListener>,
     closed_state: Arc<Mutex<ClosedState>>,
 }
 
@@ -4824,22 +4767,28 @@ impl Future for Closed {
     type Output = ConnectionError;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self
-            .closed_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(error) = state.error.clone() {
-            Poll::Ready(error)
-        } else {
-            if !state
-                .waker
-                .as_ref()
-                .is_some_and(|registered| registered.will_wake(cx.waker()))
+        let this = self.get_mut();
+        poll_wait(
+            &mut this.listener,
+            cx,
+            || {
+                this.closed_state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .changed
+                    .listen()
+            },
+            || match this
+                .closed_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .error
+                .clone()
             {
-                state.waker = Some(cx.waker().clone());
-            }
-            Poll::Pending
-        }
+                Some(error) => Poll::Ready(error),
+                None => Poll::Pending,
+            },
+        )
     }
 }
 
@@ -4852,18 +4801,23 @@ enum StreamKind {
 #[derive(Debug)]
 /// Future returned by [`Connection::open_uni`].
 pub struct OpenUni {
+    listener: Option<EventListener>,
     connection: Connection,
 }
 
 impl OpenUni {
     /// Resolves synchronously when stream credit is already available.
     pub fn into_inner(self) -> Result<SendStream, ConnectionError> {
-        if let Some(error) = self.connection.closed_error() {
+        Self::try_open(&self.connection)
+    }
+
+    fn try_open(connection: &Connection) -> Result<SendStream, ConnectionError> {
+        if let Some(error) = connection.closed_error() {
             return Err(error);
         }
-        self.connection
+        connection
             .open_outgoing_stream(StreamKind::Uni)
-            .map(|stream_id| self.connection.send_stream_handle(stream_id))
+            .map(|stream_id| connection.send_stream_handle(stream_id))
     }
 }
 
@@ -4871,46 +4825,48 @@ impl Future for OpenUni {
     type Output = Result<SendStream, ConnectionError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if let Some(error) = self.connection.closed_error() {
-            return Poll::Ready(Err(error));
-        }
-        match self.connection.open_outgoing_stream(StreamKind::Uni) {
-            Ok(stream_id) => Poll::Ready(Ok(self.connection.send_stream_handle(stream_id))),
-            Err(ConnectionError::UnidirectionalStreamLimitReached) => {
-                self.connection
+        let this = self.get_mut();
+        let connection = &this.connection;
+        poll_wait(
+            &mut this.listener,
+            cx,
+            || {
+                connection
                     .open_stream_wakers
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .register(StreamKind::Uni, cx.waker());
-                if let Some(error) = self.connection.closed_error() {
-                    Poll::Ready(Err(error))
-                } else {
-                    Poll::Pending
-                }
-            }
-            Err(error) => Poll::Ready(Err(error)),
-        }
+                    .for_kind(StreamKind::Uni)
+                    .listen()
+            },
+            || match Self::try_open(connection) {
+                Err(ConnectionError::UnidirectionalStreamLimitReached) => Poll::Pending,
+                result => Poll::Ready(result),
+            },
+        )
     }
 }
 
 #[derive(Debug)]
 /// Future returned by [`Connection::open_bi`].
 pub struct OpenBi {
+    listener: Option<EventListener>,
     connection: Connection,
 }
 
 impl OpenBi {
     /// Resolves synchronously when stream credit is already available.
     pub fn into_inner(self) -> Result<BiStream, ConnectionError> {
-        if let Some(error) = self.connection.closed_error() {
+        Self::try_open(&self.connection)
+    }
+
+    fn try_open(connection: &Connection) -> Result<BiStream, ConnectionError> {
+        if let Some(error) = connection.closed_error() {
             return Err(error);
         }
-        self.connection
+        connection
             .open_outgoing_stream(StreamKind::Bi)
             .map(|stream_id| {
                 (
-                    self.connection.send_stream_handle(stream_id),
-                    self.connection.recv_stream_handle(stream_id),
+                    connection.send_stream_handle(stream_id),
+                    connection.recv_stream_handle(stream_id),
                 )
             })
     }
@@ -4920,28 +4876,22 @@ impl Future for OpenBi {
     type Output = Result<BiStream, ConnectionError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if let Some(error) = self.connection.closed_error() {
-            return Poll::Ready(Err(error));
-        }
-        match self.connection.open_outgoing_stream(StreamKind::Bi) {
-            Ok(stream_id) => Poll::Ready(Ok((
-                self.connection.send_stream_handle(stream_id),
-                self.connection.recv_stream_handle(stream_id),
-            ))),
-            Err(ConnectionError::BidirectionalStreamLimitReached) => {
-                self.connection
+        let this = self.get_mut();
+        let connection = &this.connection;
+        poll_wait(
+            &mut this.listener,
+            cx,
+            || {
+                connection
                     .open_stream_wakers
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .register(StreamKind::Bi, cx.waker());
-                if let Some(error) = self.connection.closed_error() {
-                    Poll::Ready(Err(error))
-                } else {
-                    Poll::Pending
-                }
-            }
-            Err(error) => Poll::Ready(Err(error)),
-        }
+                    .for_kind(StreamKind::Bi)
+                    .listen()
+            },
+            || match Self::try_open(connection) {
+                Err(ConnectionError::BidirectionalStreamLimitReached) => Poll::Pending,
+                result => Poll::Ready(result),
+            },
+        )
     }
 }
 
@@ -4955,8 +4905,9 @@ fn proto_stream_limit_kind(kind: StreamKind) -> StreamLimitKind {
 #[derive(Debug)]
 /// Future returned by [`Connection::accept_uni`].
 pub struct AcceptUni {
+    listener: Option<EventListener>,
     proto: Arc<Mutex<quion_proto::connection::Connection>>,
-    accept_wakers: Arc<Mutex<AcceptWakers>>,
+    accept_wakers: Arc<StreamEvents>,
     closed_state: Arc<Mutex<ClosedState>>,
     qlog: SharedQlogState,
     stream_wakers: Arc<Mutex<StreamWakers>>,
@@ -4978,55 +4929,60 @@ impl Future for AcceptUni {
     type Output = Result<RecvStream, ConnectionError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut proto = self
-            .proto
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(stream_id) = proto.accept_recv_stream_where(is_unidirectional) {
-            Poll::Ready(Ok(RecvStream::new(
-                self.proto.clone(),
-                self.closed_state.clone(),
-                self.qlog.clone(),
-                self.stream_wakers.clone(),
-                self.stream_reset_state.clone(),
-                self.protocol_memory.clone(),
-                #[cfg(all(
-                    feature = "runtime-tokio",
-                    any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-                ))]
-                self.runtime_notify.clone(),
-                #[cfg(all(
-                    feature = "runtime-tokio",
-                    any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-                ))]
-                self.endpoint_runtime_notify.clone(),
-                stream_id,
-            )))
-        } else {
-            drop(proto);
-            if let Some(error) = self
-                .closed_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .error
-                .clone()
-            {
-                return Poll::Ready(Err(error));
-            }
-            self.accept_wakers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .register(StreamKind::Uni, cx.waker());
-            Poll::Pending
-        }
+        let this = self.get_mut();
+        poll_wait(
+            &mut this.listener,
+            cx,
+            || this.accept_wakers.for_kind(StreamKind::Uni).listen(),
+            || {
+                let mut proto = this
+                    .proto
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(stream_id) = proto.accept_recv_stream_where(is_unidirectional) {
+                    Poll::Ready(Ok(RecvStream::new(
+                        this.proto.clone(),
+                        this.closed_state.clone(),
+                        this.qlog.clone(),
+                        this.stream_wakers.clone(),
+                        this.stream_reset_state.clone(),
+                        this.protocol_memory.clone(),
+                        #[cfg(all(
+                            feature = "runtime-tokio",
+                            any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+                        ))]
+                        this.runtime_notify.clone(),
+                        #[cfg(all(
+                            feature = "runtime-tokio",
+                            any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+                        ))]
+                        this.endpoint_runtime_notify.clone(),
+                        stream_id,
+                    )))
+                } else {
+                    drop(proto);
+                    if let Some(error) = this
+                        .closed_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .error
+                        .clone()
+                    {
+                        return Poll::Ready(Err(error));
+                    }
+                    Poll::Pending
+                }
+            },
+        )
     }
 }
 
 #[derive(Debug)]
 /// Future returned by [`Connection::accept_bi`].
 pub struct AcceptBi {
+    listener: Option<EventListener>,
     proto: Arc<Mutex<quion_proto::connection::Connection>>,
-    accept_wakers: Arc<Mutex<AcceptWakers>>,
+    accept_wakers: Arc<StreamEvents>,
     closed_state: Arc<Mutex<ClosedState>>,
     qlog: SharedQlogState,
     stream_wakers: Arc<Mutex<StreamWakers>>,
@@ -5051,80 +5007,84 @@ impl Future for AcceptBi {
     type Output = Result<BiStream, ConnectionError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let initial_send_limit = self
-            .negotiated_transport
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .and_then(|transport| transport.initial_max_stream_data_bidi_local);
-        let mut proto = self
-            .proto
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(stream_id) =
-            proto.accept_recv_stream_where(|stream_id| !is_unidirectional(stream_id))
-        {
-            if let Some(initial_send_limit) = initial_send_limit {
-                proto
-                    .increase_stream_send_limit(stream_id, initial_send_limit.into_inner())
-                    .map_err(map_proto_error)?;
-            }
-            Poll::Ready(Ok((
-                SendStream::new(
-                    self.proto.clone(),
-                    self.closed_state.clone(),
-                    self.qlog.clone(),
-                    self.stream_write_state.clone(),
-                    self.stream_stop_state.clone(),
-                    self.protocol_memory.clone(),
-                    #[cfg(all(
-                        feature = "runtime-tokio",
-                        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-                    ))]
-                    self.runtime_notify.clone(),
-                    #[cfg(all(
-                        feature = "runtime-tokio",
-                        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-                    ))]
-                    self.endpoint_runtime_notify.clone(),
-                    stream_id,
-                ),
-                RecvStream::new(
-                    self.proto.clone(),
-                    self.closed_state.clone(),
-                    self.qlog.clone(),
-                    self.stream_wakers.clone(),
-                    self.stream_reset_state.clone(),
-                    self.protocol_memory.clone(),
-                    #[cfg(all(
-                        feature = "runtime-tokio",
-                        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-                    ))]
-                    self.runtime_notify.clone(),
-                    #[cfg(all(
-                        feature = "runtime-tokio",
-                        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-                    ))]
-                    self.endpoint_runtime_notify.clone(),
-                    stream_id,
-                ),
-            )))
-        } else {
-            drop(proto);
-            if let Some(error) = self
-                .closed_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .error
-                .clone()
-            {
-                return Poll::Ready(Err(error));
-            }
-            self.accept_wakers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .register(StreamKind::Bi, cx.waker());
-            Poll::Pending
-        }
+        let this = self.get_mut();
+        poll_wait(
+            &mut this.listener,
+            cx,
+            || this.accept_wakers.for_kind(StreamKind::Bi).listen(),
+            || {
+                let initial_send_limit = this
+                    .negotiated_transport
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .and_then(|transport| transport.initial_max_stream_data_bidi_local);
+                let mut proto = this
+                    .proto
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(stream_id) =
+                    proto.accept_recv_stream_where(|stream_id| !is_unidirectional(stream_id))
+                {
+                    if let Some(initial_send_limit) = initial_send_limit {
+                        proto
+                            .increase_stream_send_limit(stream_id, initial_send_limit.into_inner())
+                            .map_err(map_proto_error)?;
+                    }
+                    Poll::Ready(Ok((
+                        SendStream::new(
+                            this.proto.clone(),
+                            this.closed_state.clone(),
+                            this.qlog.clone(),
+                            this.stream_write_state.clone(),
+                            this.stream_stop_state.clone(),
+                            this.protocol_memory.clone(),
+                            #[cfg(all(
+                                feature = "runtime-tokio",
+                                any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+                            ))]
+                            this.runtime_notify.clone(),
+                            #[cfg(all(
+                                feature = "runtime-tokio",
+                                any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+                            ))]
+                            this.endpoint_runtime_notify.clone(),
+                            stream_id,
+                        ),
+                        RecvStream::new(
+                            this.proto.clone(),
+                            this.closed_state.clone(),
+                            this.qlog.clone(),
+                            this.stream_wakers.clone(),
+                            this.stream_reset_state.clone(),
+                            this.protocol_memory.clone(),
+                            #[cfg(all(
+                                feature = "runtime-tokio",
+                                any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+                            ))]
+                            this.runtime_notify.clone(),
+                            #[cfg(all(
+                                feature = "runtime-tokio",
+                                any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+                            ))]
+                            this.endpoint_runtime_notify.clone(),
+                            stream_id,
+                        ),
+                    )))
+                } else {
+                    drop(proto);
+                    if let Some(error) = this
+                        .closed_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .error
+                        .clone()
+                    {
+                        return Poll::Ready(Err(error));
+                    }
+                    Poll::Pending
+                }
+            },
+        )
     }
 }
 
@@ -5209,6 +5169,50 @@ mod tests {
             std::mem::size_of::<Connection>(),
             std::mem::size_of::<Arc<ConnectionInner>>()
         );
+    }
+
+    #[test]
+    fn concurrent_waiters_receive_close_after_another_waiter_is_cancelled() {
+        let conn = Connection::new(
+            "127.0.0.1:1".parse().unwrap(),
+            "127.0.0.1:2".parse().unwrap(),
+        );
+        let live = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let waker = counting_waker(live.clone());
+        let cancelled_waker = counting_waker(cancelled.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut cancelled_cx = Context::from_waker(&cancelled_waker);
+        let mut first = conn.closed();
+        let mut second = conn.closed();
+        let mut accept = conn.accept_bi();
+        let mut datagram = conn.read_datagram();
+        assert!(Pin::new(&mut first).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut second).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut accept).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut datagram).poll(&mut cx).is_pending());
+        assert!(
+            Pin::new(&mut conn.closed())
+                .poll(&mut cancelled_cx)
+                .is_pending()
+        );
+        assert!(
+            Pin::new(&mut conn.accept_bi())
+                .poll(&mut cancelled_cx)
+                .is_pending()
+        );
+        assert!(
+            Pin::new(&mut conn.read_datagram_bytes())
+                .poll(&mut cancelled_cx)
+                .is_pending()
+        );
+        conn.abort();
+        assert_eq!(live.load(Ordering::SeqCst), 4);
+        assert_eq!(cancelled.load(Ordering::SeqCst), 0);
+        assert!(Pin::new(&mut first).poll(&mut cx).is_ready());
+        assert!(Pin::new(&mut second).poll(&mut cx).is_ready());
+        assert!(Pin::new(&mut accept).poll(&mut cx).is_ready());
+        assert!(Pin::new(&mut datagram).poll(&mut cx).is_ready());
     }
 
     #[test]
@@ -6403,6 +6407,10 @@ mod tests {
         let (mut send, _) = connection.open_bi().into_inner().unwrap();
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
+        assert_eq!(
+            Box::pin(send.write(&[])).as_mut().poll(&mut cx),
+            Poll::Ready(Ok(0))
+        );
         let mut write = Box::pin(send.write(b"hello world"));
 
         assert!(matches!(write.as_mut().poll(&mut cx), Poll::Pending));
