@@ -18,14 +18,14 @@ rustls-ring = ["dep:rustls", "dep:ring", "rustls/ring"]
 # independently of the rustls TLS crypto provider.
 rustls-aws-lc-rs = ["dep:rustls", "dep:ring", "dep:aws-lc-rs", "rustls/aws-lc-rs"]
 datagram = []
-qlog = ["dep:qlog", "dep:serde", "dep:serde_json"]
+qlog = ["dep:serde", "dep:serde_json"]
 zero-rtt = []
 connection-migration = []
 unstable-bbr3 = []
 unstable-multipath = []
 unstable-address-discovery = []
 unstable-nat-traversal = []
-arbitrary = ["dep:arbitrary"]
+arbitrary = []
 
 [dependencies]
 bytes.workspace = true
@@ -35,7 +35,6 @@ rustls = { workspace = true, optional = true }
 ring = { workspace = true, optional = true }
 smallvec.workspace = true
 aws-lc-rs = { workspace = true, optional = true }
-tinyvec.workspace = true
 rand.workspace = true
 hmac.workspace = true
 sha2.workspace = true
@@ -43,14 +42,12 @@ web-time.workspace = true
 aes-gcm.workspace = true
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
-qlog = { workspace = true, optional = true }
-arbitrary = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
 rcgen.workspace = true
 time.workspace = true
-quinn-proto-reference = { package = "quinn-proto", version = "=0.11.16", default-features = false }
+quinn-proto-reference = { package = "quinn-proto", version = "=0.11.19", default-features = false }
 
 [[bench]]
 name = "congestion"

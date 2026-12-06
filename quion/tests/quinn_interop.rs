@@ -75,6 +75,7 @@ impl rustls::client::ClientSessionStore for ObservedTickets {
 }
 
 #[cfg(feature = "zero-rtt")]
+#[allow(deprecated, reason = "the ring backend is explicitly selected")]
 fn observed_resumption_config(
     identity: &TestIdentity,
 ) -> (rustls::ClientConfig, Arc<ObservedTickets>) {
@@ -95,6 +96,7 @@ fn observed_resumption_config(
     (tls, tickets)
 }
 
+#[allow(deprecated, reason = "the ring backend is explicitly selected")]
 fn install_crypto_provider() {
     INSTALL_CRYPTO_PROVIDER.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
