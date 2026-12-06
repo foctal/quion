@@ -8277,14 +8277,21 @@ impl ClientCryptoConnection {
         }
         let start = self.initial_send_offset;
         let end = start.saturating_add(capacity).min(crypto_data.len());
-        let frame = quion_proto::crypto::stream::CryptoFrame {
-            level: quion_proto::crypto::EncryptionLevel::Initial,
-            offset: start as u64,
-            bytes: crypto_data[start..end].to_vec(),
-        };
+        // A second ClientHello after TLS HelloRetryRequest continues the same
+        // Initial CRYPTO stream, even when the first ClientHello was fragmented.
+        let effects = self
+            .connection
+            .with_proto_mut(|proto| {
+                proto.queue_crypto_bytes(
+                    quion_proto::crypto::EncryptionLevel::Initial,
+                    &crypto_data[start..end],
+                    capacity,
+                )
+            })
+            .map_err(|error| ConnectionError::TransportError(error.transport_code()))?;
         let packet = self
             .initial_builder
-            .build_initial_padded(&protector, &[frame], 1200)
+            .build_initial_padded(&protector, &effects.crypto_frames, 1200)
             .map_err(|error| ConnectionError::TransportError(error.transport_code()))?;
         self.last_initial_send_start = start;
         self.initial_send_offset = end;

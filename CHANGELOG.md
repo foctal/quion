@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+- Fix client handshakes that require a TLS HelloRetryRequest, including AWS-LC
+  clients connecting to servers with a different preferred key exchange group.
+
 ## 0.3.0
 
 - Add `Endpoint::client_from_socket`, `Endpoint::server_from_socket`, and

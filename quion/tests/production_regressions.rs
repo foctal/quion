@@ -70,6 +70,55 @@ async fn connect_loopback(
 }
 
 #[tokio::test]
+async fn client_completes_tls_hello_retry_request() {
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+
+    let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    // Both client providers support P-256 but offer a different initial key share.
+    #[allow(deprecated, reason = "the Quinn test peer uses ring")]
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![rustls::crypto::ring::kx_group::SECP256R1];
+    let tls = rustls::ServerConfig::builder_with_provider(provider.into())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![identity.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    let server = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(std::sync::Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+        )),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(identity.cert.der().clone()).unwrap();
+    client.set_default_client_config(
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .unwrap()
+            .build(),
+    );
+
+    let (client_conn, server_conn) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            client
+                .connect(server.local_addr().unwrap(), "localhost")
+                .unwrap(),
+            async { server.accept().await.unwrap().await },
+        )
+    })
+    .await
+    .expect("TLS HelloRetryRequest handshake timed out");
+    client_conn.unwrap();
+    server_conn.unwrap();
+}
+
+#[tokio::test]
 async fn delayed_read_replenishes_credit() {
     let mut transport = TransportConfig::default();
     transport.set_initial_max_stream_data_uni(VarInt::from_u32(1024));
