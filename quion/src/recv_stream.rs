@@ -372,6 +372,7 @@ impl RecvStream {
             if finished {
                 return Poll::Ready(Ok(chunks));
             }
+            self.check_closed()?;
             return Poll::Pending;
         }
 
@@ -569,6 +570,7 @@ impl Future for ReceivedReset<'_> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .register_waiter(stream_id, cx.waker());
         drop(proto);
+        this.stream.check_closed()?;
         Poll::Pending
     }
 }

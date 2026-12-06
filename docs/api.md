@@ -14,6 +14,12 @@ Create a server endpoint with `Endpoint::server`, passing a fully built
 `ServerConfig`. For rustls-backed operation, use
 `ServerConfig::builder().with_single_cert_from_pem_files(...).build()?`.
 
+Use `Endpoint::client_from_socket` or `Endpoint::server_from_socket` to keep an
+existing local address and port. Pass a bound, unconnected `std::net::UdpSocket`
+and stop any other readers first. The endpoint sets the socket to nonblocking
+mode. Client TLS configuration and server driver startup use the same APIs as
+address-bound endpoints.
+
 Internet-facing servers should size admission and memory controls through
 `TransportConfig`. In particular,
 `set_max_tracked_endpoint_paths` bounds retained anti-amplification state for
@@ -66,11 +72,8 @@ completes.
 On the server side, `Endpoint::accept().await` yields an `Incoming`, and
 awaiting the `Incoming` future yields the established `Connection`.
 
-`Connection` is a compact shared-state handle. Clone it when independent
-tasks need to open or accept streams; cloning does not duplicate protocol,
-transport-configuration, or connection-ID state. Connection-local
-synchronization state shares the same allocation; services retained by stream
-and operation futures remain independently reference counted.
+Clone a `Connection` to open or accept streams from several tasks. The handles
+share transport state and observe the same close reason.
 
 Use `Connection::close(error_code, reason)` to close an established connection.
 
@@ -190,11 +193,8 @@ For Tokio-based clients, the first runtime-driven `Endpoint::connect(...)`
 starts one endpoint-owned UDP driver. Concurrent handshakes and established
 connections share that driver, which routes packets by connection ID.
 
-`Runtime` is the public scheduling boundary for task spawn, timer sleep, and
-cooperative yield. `TokioRuntime` is the first implementation and is used by
-the Tokio driver work limiter. UDP readiness remains runtime-specific; a smol
-driver must supply equivalent nonblocking UDP readiness before
-`runtime-smol` can become a supported endpoint runtime.
+`TokioRuntime` implements the `Runtime` trait for spawning tasks, sleeping, and
+yielding. Tokio is the supported endpoint runtime.
 
 ## Idle Lifetime and Keep-Alive
 
@@ -276,11 +276,6 @@ The workspace includes runnable examples for common setups:
   builder-based client verifier override for test environments
 - `custom_runtime`: manual Tokio runtime construction around `quion`
 
-## Current Scope
-
-The high-level API is experimental. See [known limitations](limitations.md)
-for unsupported features and outstanding validation.
-
 ## Lifecycle and resource policies
 
 Dropping an unfinished `SendStream` queues FIN after the bytes already accepted
@@ -312,9 +307,3 @@ even under the default `disable_active_migration` policy. Clients continue to
 reject unexpected server addresses. This does not make active migration a
 supported production feature; independent-peer migration tests remain
 outstanding.
-
-The sans-I/O `register_local_stream` and `increase_stream_send_limit` methods
-return `Result` because admission can fail. Callers must handle the result.
-`Transmit::path_response` identifies a response token so a runtime can route it
-back to the corresponding PATH_CHALLENGE source independently of its candidate
-probe destination.

@@ -6,9 +6,9 @@ quion is split into three transport layers:
 - `quion-udp`: UDP socket and packet batch support.
 - `quion`: user-facing async API that drives the protocol core.
 
-The protocol core never performs socket I/O and never depends on a runtime. Time,
-randomness, packet input, and application events are injected through explicit
-interfaces so tests can reproduce state transitions exactly.
+The protocol core takes packets, timestamps, and application events as input.
+It needs no socket or async runtime. Endpoint construction generates random
+Retry keys and connection IDs.
 
 ## UDP address families
 
