@@ -3,35 +3,11 @@
     any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
 ))]
 
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+mod common;
+
+use std::time::Duration;
 
 use quion::{ClientConfig, Connection, Endpoint, ServerConfig, TransportConfig, VarInt};
-static NEXT_TEST_CERT_ID: AtomicU64 = AtomicU64::new(0);
-
-fn write_test_cert_materials() -> (PathBuf, PathBuf) {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let unique = NEXT_TEST_CERT_ID.fetch_add(1, Ordering::Relaxed);
-    let base = std::env::temp_dir().join(format!(
-        "quion-loopback-{}-{stamp}-{unique}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&base).unwrap();
-    let cert_path = base.join("cert.pem");
-    let key_path = base.join("key.pem");
-    fs::write(&cert_path, cert.pem()).unwrap();
-    fs::write(&key_path, signing_key.serialize_pem()).unwrap();
-    (cert_path, key_path)
-}
 
 async fn connect_loopback(
     client_transport: TransportConfig,
@@ -43,7 +19,7 @@ async fn connect_loopback(
     Connection,
     Connection,
 ) {
-    let (cert_path, key_path) = write_test_cert_materials();
+    let (_directory, cert_path, key_path) = common::test_certificate();
     let client_config = ClientConfig::builder()
         .with_root_certificates_from_pem_file(&cert_path)
         .unwrap()
@@ -122,12 +98,15 @@ async fn open_bi_nonempty(connection: &Connection) -> (quion::SendStream, quion:
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn loopback_exposes_alpn_and_peer_certificates() {
-    let (cert_path, key_path) = write_test_cert_materials();
+async fn adopted_sockets_preserve_addresses_and_authenticate_peers() {
+    let (_directory, cert_path, key_path) = common::test_certificate();
+    // Exercise a ClientHello spanning several Initials, including after Retry.
+    let mut protocols = vec![b"quion-echo".to_vec()];
+    protocols.extend((0..8).map(|index| vec![b'a' + index; 200]));
     let client_config = ClientConfig::builder()
         .with_root_certificates_from_pem_file(&cert_path)
         .unwrap()
-        .with_alpn_protocols([b"quion-echo".to_vec()])
+        .with_alpn_protocols(protocols)
         .build();
     let server_config = ServerConfig::builder()
         .with_single_cert_from_pem_files(&cert_path, &key_path)
@@ -136,9 +115,13 @@ async fn loopback_exposes_alpn_and_peer_certificates() {
         .build()
         .unwrap();
 
-    let client_endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let client_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client_addr = client_socket.local_addr().unwrap();
+    let server_addr = server_socket.local_addr().unwrap();
+    let client_endpoint = Endpoint::client_from_socket(Default::default(), client_socket).unwrap();
     client_endpoint.set_default_client_config(client_config);
-    let server_endpoint = Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let server_endpoint = Endpoint::server_from_socket(server_config, server_socket).unwrap();
     let server_driver = server_endpoint
         .spawn_default_server_udp_driver(65_535)
         .unwrap();
@@ -159,6 +142,8 @@ async fn loopback_exposes_alpn_and_peer_certificates() {
         .expect("incoming completion timed out")
         .unwrap();
 
+    assert_eq!(client.remote_address(), server_addr);
+    assert_eq!(server.remote_address(), client_addr);
     assert_eq!(client.alpn_protocol(), Some(b"quion-echo".to_vec()));
     assert_eq!(server.alpn_protocol(), Some(b"quion-echo".to_vec()));
     assert!(client.peer_identity().is_some_and(|cert| !cert.is_empty()));
@@ -180,7 +165,7 @@ async fn loopback_exposes_alpn_and_peer_certificates() {
 
 #[test]
 fn split_runtime_loopback_echo_succeeds() {
-    let (cert_path, key_path) = write_test_cert_materials();
+    let (_directory, cert_path, key_path) = common::test_certificate();
     let server_cert_path = cert_path.clone();
     let client_cert_path = cert_path.clone();
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();

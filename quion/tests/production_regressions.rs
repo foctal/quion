@@ -3,35 +3,11 @@
     any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
 ))]
 
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+mod common;
+
+use std::time::Duration;
 
 use quion::{ClientConfig, Connection, Endpoint, ServerConfig, TransportConfig, VarInt};
-static NEXT_TEST_CERT_ID: AtomicU64 = AtomicU64::new(0);
-
-fn write_test_cert_materials() -> (PathBuf, PathBuf) {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let unique = NEXT_TEST_CERT_ID.fetch_add(1, Ordering::Relaxed);
-    let base = std::env::temp_dir().join(format!(
-        "quion-loopback-{}-{stamp}-{unique}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&base).unwrap();
-    let cert_path = base.join("cert.pem");
-    let key_path = base.join("key.pem");
-    fs::write(&cert_path, cert.pem()).unwrap();
-    fs::write(&key_path, signing_key.serialize_pem()).unwrap();
-    (cert_path, key_path)
-}
 
 async fn connect_loopback(
     client_transport: TransportConfig,
@@ -43,7 +19,7 @@ async fn connect_loopback(
     Connection,
     Connection,
 ) {
-    let (cert_path, key_path) = write_test_cert_materials();
+    let (_directory, cert_path, key_path) = common::test_certificate();
     let client_config = ClientConfig::builder()
         .with_root_certificates_from_pem_file(&cert_path)
         .unwrap()
@@ -109,15 +85,14 @@ async fn delayed_read_replenishes_credit() {
     ce.abort();
     se.abort();
     driver.stop().await.unwrap();
-    assert!(
-        result.is_ok(),
-        "reading an idle stream did not transmit fresh credit within 500 ms"
-    );
+    result
+        .expect("reading an idle stream did not transmit fresh credit within 500 ms")
+        .unwrap();
 }
 
 #[tokio::test]
 async fn dropped_connecting_cancels_handshake() {
-    let (cert_path, key_path) = write_test_cert_materials();
+    let (_directory, cert_path, key_path) = common::test_certificate();
     let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     client.set_default_client_config(
         ClientConfig::builder()
@@ -159,9 +134,9 @@ async fn dropped_send_stream_notifies_peer() {
     ce.abort();
     se.abort();
     driver.stop().await.unwrap();
-    assert!(
-        result.is_ok(),
-        "dropped sender produced neither FIN nor RESET_STREAM"
+    assert_eq!(
+        result.expect("dropped sender did not deliver FIN").unwrap(),
+        b"request"
     );
 }
 
@@ -235,7 +210,7 @@ fn peer_cannot_create_local_bidirectional_streams() {
 
 #[tokio::test]
 async fn cancelling_silent_handshakes_releases_reservations_without_idle_timeout() {
-    let (cert_path, _) = write_test_cert_materials();
+    let (_directory, cert_path, _) = common::test_certificate();
     let mut transport = TransportConfig::default();
     transport.set_max_idle_timeout(VarInt::ZERO);
     let endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -275,8 +250,11 @@ async fn cancelling_silent_handshakes_releases_reservations_without_idle_timeout
 
 #[tokio::test]
 async fn default_server_survives_client_nat_port_rebinding() {
-    use std::sync::{Arc, atomic::AtomicBool};
-    let (cert_path, key_path) = write_test_cert_materials();
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let (_directory, cert_path, key_path) = common::test_certificate();
     let ce = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     ce.set_default_client_config(
         ClientConfig::builder()
