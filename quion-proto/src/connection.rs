@@ -2611,7 +2611,7 @@ impl Connection {
             if plaintext.is_empty() {
                 break;
             }
-            session.read_tls(&plaintext)?;
+            session.read_tls_at(level, &plaintext)?;
             effects
                 .connection_events
                 .push(ConnectionEvent::CryptoDataReceived(CryptoData {

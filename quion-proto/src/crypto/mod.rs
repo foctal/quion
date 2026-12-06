@@ -27,6 +27,10 @@ pub trait CryptoProvider: Send + Sync + 'static {
 pub trait CryptoSession: Send + 'static {
     fn write_tls(&mut self, out: &mut Vec<u8>) -> Result<()>;
     fn read_tls(&mut self, input: &[u8]) -> Result<()>;
+    /// Processes CRYPTO data from a single encryption level.
+    fn read_tls_at(&mut self, _level: EncryptionLevel, input: &[u8]) -> Result<()> {
+        self.read_tls(input)
+    }
     fn is_handshaking(&self) -> bool;
 }
 
