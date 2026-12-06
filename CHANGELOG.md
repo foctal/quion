@@ -5,6 +5,8 @@
 - Add `Endpoint::client_from_socket`, `Endpoint::server_from_socket`, and
   `quion_udp::UdpSocket::from_std` for bound, unconnected UDP sockets.
 - Wake concurrent stream, datagram, accept, and close waiters independently.
+- Release congestion-window capacity when an MTU probe is lost so stream
+  transfers can continue after packet loss.
 - Use the configured Retry lifetime for replay detection. Preserve retained
   entries when resizing the cache and omit Retry keys from debug output.
 - Bound UDP batch buffer reuse and Linux GSO payloads. Preserve IPv6 peer scope
