@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "quion"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytes",
  "dhat",
@@ -962,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "quion-fuzz"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libfuzzer-sys",
  "quion-proto",
@@ -973,11 +973,11 @@ dependencies = [
 
 [[package]]
 name = "quion-h3"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "quion-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "quion-udp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "smallvec",

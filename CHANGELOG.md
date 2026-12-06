@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
 
 - Fix client handshakes that require a TLS HelloRetryRequest, including AWS-LC
   clients connecting to servers with a different preferred key exchange group.

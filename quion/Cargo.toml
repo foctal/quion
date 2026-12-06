@@ -32,8 +32,8 @@ wasm = []
 
 [dependencies]
 event-listener = "5"
-quion-proto = { path = "../quion-proto", version = "0.3.0", default-features = false }
-quion-udp = { path = "../quion-udp", version = "0.3.0", default-features = false }
+quion-proto = { path = "../quion-proto", version = "0.3.1", default-features = false }
+quion-udp = { path = "../quion-udp", version = "0.3.1", default-features = false }
 rand.workspace = true
 hmac.workspace = true
 sha2.workspace = true
