@@ -19,6 +19,8 @@ use super::Capabilities;
 const CONTROL_BYTES: usize = 128;
 const CONTROL_WORDS: usize = CONTROL_BYTES / mem::size_of::<usize>();
 const OPTION_ON: u32 = 1;
+// Bound each native UDP burst and its reusable payload storage.
+const MAX_SEND_SEGMENTS: usize = 16;
 
 type ReceiveMessageFn = WinSock::LPFN_WSARECVMSG;
 
@@ -55,7 +57,13 @@ pub(crate) fn configure(socket: &UdpSocket) -> Capabilities {
         ecn: EcnCapabilities::new(ecn_read, true),
         destination_ip,
         interface,
-        gso: false,
+        // Probe without changing the socket-wide segment size. Only
+        // individual WSASendMsg calls may request segmentation.
+        gso: cfg!(feature = "gso")
+            && matches!(
+                socket_option(raw, WinSock::IPPROTO_UDP, WinSock::UDP_SEND_MSG_SIZE),
+                Ok(0)
+            ),
         gro: false,
         receive_message,
     }
@@ -160,20 +168,39 @@ pub(crate) fn send(
     bound_local: SocketAddr,
     transmit: &Transmit,
 ) -> io::Result<usize> {
+    if transmit.segment_size.is_some() && (!cfg!(feature = "gso") || receive_message.is_none()) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     if receive_message.is_none() {
         return socket.send_to(&transmit.contents, transmit.destination);
     }
 
+    send_message(
+        socket,
+        bound_local,
+        transmit,
+        &transmit.contents,
+        transmit.segment_size,
+    )
+}
+
+fn send_message(
+    socket: &UdpSocket,
+    bound_local: SocketAddr,
+    transmit: &Transmit,
+    payload: &[u8],
+    segment_size: Option<usize>,
+) -> io::Result<usize> {
     let destination = socket2::SockAddr::from(transmit.destination);
-    let mut data = WinSock::WSABUF {
-        len: u32::try_from(transmit.contents.len()).unwrap_or(u32::MAX),
-        buf: transmit.contents.as_ptr().cast_mut(),
+    let mut buffer = WinSock::WSABUF {
+        len: u32::try_from(payload.len()).map_err(|_| io::ErrorKind::InvalidInput)?,
+        buf: payload.as_ptr().cast_mut(),
     };
     let mut control = [0usize; CONTROL_WORDS];
     let mut message = WinSock::WSAMSG {
         name: destination.as_ptr().cast_mut().cast(),
         namelen: destination.len(),
-        lpBuffers: ptr::from_mut(&mut data),
+        lpBuffers: &mut buffer,
         dwBufferCount: 1,
         Control: WinSock::WSABUF {
             len: CONTROL_BYTES as u32,
@@ -182,6 +209,18 @@ pub(crate) fn send(
         dwFlags: 0,
     };
     let mut control_len = 0;
+    if let Some(size) = segment_size {
+        if size == 0 || size > 65_507 || payload.len() > 65_507 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        push_control(
+            &mut message,
+            &mut control_len,
+            WinSock::IPPROTO_UDP,
+            WinSock::UDP_SEND_MSG_SIZE,
+            size as u32,
+        )?;
+    }
     if let Some(ecn) = transmit.ecn {
         let value = i32::from(ecn.bits());
         let (level, kind) = if destination_is_ipv4(transmit.destination) {
@@ -204,6 +243,10 @@ pub(crate) fn send(
     }
 
     let mut sent = 0;
+    // SAFETY: The WSABUF length is checked against the borrowed slice.
+    // WSASendMsg reads the payload synchronously with both overlapped
+    // arguments null. The buffer, payload, destination and control storage
+    // remain live until it returns. The send API does not mutate payloads.
     let result = unsafe {
         WinSock::WSASendMsg(
             socket.as_raw_socket() as WinSock::SOCKET,
@@ -227,18 +270,77 @@ pub(crate) fn send(
     Ok(sent as usize)
 }
 
+fn send_group_len(packets: &[Transmit]) -> usize {
+    let first = &packets[0];
+    let size = first.contents.len();
+    if size == 0 || size > 65_507 || first.segment_size.is_some() {
+        return 1;
+    }
+    packets
+        .iter()
+        .take(MAX_SEND_SEGMENTS.min(65_507 / size))
+        .take_while(|next| {
+            next.segment_size.is_none()
+                && next.contents.len() == size
+                && next.destination == first.destination
+                && next.source == first.source
+                && next.ecn == first.ecn
+                && next.send_at == first.send_at
+        })
+        .count()
+}
+
+fn assemble_segments(scratch: &mut Vec<u8>, group: &[Transmit]) {
+    // send_group_len limits the group to equal-sized datagrams within
+    // one UDP payload. Each segment is already an independent packet.
+    scratch.clear();
+    scratch.reserve(group.len() * group[0].contents.len());
+    for packet in group {
+        scratch.extend_from_slice(&packet.contents);
+    }
+}
+
 pub(crate) fn send_batch(
     socket: &UdpSocket,
     receive_message: ReceiveMessageFn,
+    mut gso: bool,
     bound_local: SocketAddr,
     batch: &BatchSend,
 ) -> io::Result<usize> {
     let mut sent = 0;
-    for transmit in batch.iter() {
-        match send(socket, receive_message, bound_local, transmit) {
+    while sent < batch.len() {
+        let packets = &batch.as_slice()[sent..];
+        if gso && receive_message.is_some() {
+            let count = send_group_len(packets);
+            if count > 1
+                && let Ok(mut scratch) = batch.send_scratch.try_lock()
+            {
+                assemble_segments(&mut scratch, &packets[..count]);
+                let first = &packets[0];
+                let result = send_message(
+                    socket,
+                    bound_local,
+                    first,
+                    &scratch,
+                    Some(first.contents.len()),
+                );
+                scratch.clear();
+                drop(scratch);
+                match result {
+                    Ok(_) => {
+                        sent += count;
+                        continue;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    // Datagram sends are atomic. A provider rejecting the
+                    // aggregate may still accept individual packets.
+                    Err(_) => gso = false,
+                }
+            }
+        }
+        match send(socket, receive_message, bound_local, &packets[0]) {
             Ok(_) => sent += 1,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-            // Report the successful prefix. The caller retries the remaining datagrams.
             Err(_) if sent > 0 => break,
             Err(error) => return Err(error),
         }
@@ -278,19 +380,25 @@ fn set_flag(socket: WinSock::SOCKET, level: i32, name: i32) -> bool {
 }
 
 fn is_ipv6_only(socket: WinSock::SOCKET) -> io::Result<bool> {
+    socket_option(socket, WinSock::IPPROTO_IPV6, WinSock::IPV6_V6ONLY).map(|value| value != 0)
+}
+
+fn socket_option(socket: WinSock::SOCKET, level: i32, option: i32) -> io::Result<u32> {
     let mut value = 0u32;
     let mut length = mem::size_of_val(&value) as i32;
+    // SAFETY: The caller queries a DWORD option with a writable four-byte
+    // result and length. Winsock does not retain these stack pointers.
     let result = unsafe {
         WinSock::getsockopt(
             socket,
-            WinSock::IPPROTO_IPV6,
-            WinSock::IPV6_V6ONLY,
+            level,
+            option,
             ptr::from_mut(&mut value).cast(),
             &mut length,
         )
     };
     if result == 0 {
-        Ok(value != 0)
+        Ok(value)
     } else {
         Err(io::Error::last_os_error())
     }
@@ -487,4 +595,58 @@ fn control_space(payload: usize) -> usize {
 fn control_align(length: usize) -> usize {
     let alignment = mem::align_of::<usize>();
     (length + alignment - 1) & !(alignment - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouped_sends_respect_metadata_pacing_and_limits() {
+        let packet = Transmit {
+            destination: "127.0.0.1:8000".parse().unwrap(),
+            source: None,
+            ecn: None,
+            contents: vec![1; 1200],
+            segment_size: None,
+            send_at: None,
+        };
+        let packets = vec![packet.clone(); MAX_SEND_SEGMENTS + 1];
+        assert_eq!(send_group_len(&packets), MAX_SEND_SEGMENTS);
+        let mut pair = [packet.clone(), packet.clone()];
+        assert_eq!(send_group_len(&pair), 2);
+        pair[1].contents.fill(2);
+        let mut scratch = vec![9; 1];
+        assemble_segments(&mut scratch, &pair);
+        assert_eq!(scratch.len(), 2400);
+        assert_eq!(scratch[..1200], pair[0].contents);
+        assert_eq!(scratch[1200..], pair[1].contents);
+        let capacity = scratch.capacity();
+        pair.swap(0, 1);
+        assemble_segments(&mut scratch, &pair);
+        assert_eq!(scratch.capacity(), capacity);
+        assert_eq!(scratch[..1200], pair[0].contents);
+        assert_eq!(scratch[1200..], pair[1].contents);
+        pair[1].destination.set_port(8001);
+        assert_eq!(send_group_len(&pair), 1);
+        pair[1] = packet.clone();
+        pair[1].source = Some(packet.destination);
+        assert_eq!(send_group_len(&pair), 1);
+        pair[1] = packet.clone();
+        pair[1].ecn = Some(EcnCodepoint::Ect0);
+        assert_eq!(send_group_len(&pair), 1);
+        pair[1] = packet.clone();
+        pair[1].send_at = Some(web_time::Instant::now());
+        assert_eq!(send_group_len(&pair), 1);
+        pair[1] = packet.clone();
+        pair[1].segment_size = Some(600);
+        assert_eq!(send_group_len(&pair), 1);
+        pair[1] = packet;
+        pair[1].contents.pop();
+        assert_eq!(send_group_len(&pair), 1);
+        for packet in &mut pair {
+            packet.contents.resize(32_754, 0);
+        }
+        assert_eq!(send_group_len(&pair), 1);
+    }
 }

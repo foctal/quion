@@ -1,19 +1,41 @@
 //! Nonblocking UDP socket operations and the portable batch fallback.
 
-use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
-
-#[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
-use std::io;
+use std::{
+    io,
+    net::{SocketAddr, UdpSocket as StdUdpSocket},
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use socket2::SockRef;
 
-#[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
-use crate::UdpError;
-use crate::{BatchRecv, BatchSend, EcnCapabilities, RecvMeta, Result, Transmit, cmsg};
+use crate::{BatchRecv, BatchSend, EcnCapabilities, RecvMeta, Result, Transmit, UdpError, cmsg};
+
+/// A nonblocking datagram path owned by an external dispatcher, such as ICE.
+/// Implementations must enforce their own source and destination policy on
+/// every packet, including probes. Never forward STUN traffic to QUIC.
+pub trait PacketIo: std::fmt::Debug + Send + Sync + 'static {
+    /// Stable bound address with a nonzero UDP port.
+    fn local_addr(&self) -> SocketAddr;
+    /// Take one complete datagram or return None if the queue is empty.
+    /// Report terminal dispatcher failure as an error.
+    fn try_recv(&self) -> io::Result<Option<(Vec<u8>, SocketAddr)>>;
+    /// Send one complete datagram. Return WouldBlock for transient congestion.
+    fn try_send(&self, destination: SocketAddr, bytes: &[u8]) -> io::Result<()>;
+    /// Register the runtime waker and return Ready while data or a terminal
+    /// error is available. This must be cancellation safe and level triggered.
+    fn poll_readable(&self, cx: &mut Context<'_>) -> Poll<()>;
+}
+
+#[derive(Debug)]
+enum Backend {
+    Native(StdUdpSocket),
+    External(Arc<dyn PacketIo>),
+}
 
 #[derive(Debug)]
 pub struct UdpSocket {
-    inner: StdUdpSocket,
+    inner: Backend,
     local_addr: SocketAddr,
     capabilities: cmsg::Capabilities,
 }
@@ -48,10 +70,65 @@ impl UdpSocket {
         inner.set_nonblocking(true)?;
         let capabilities = cmsg::configure(&inner);
         Ok(Self {
-            inner,
+            inner: Backend::Native(inner),
             local_addr,
             capabilities,
         })
+    }
+
+    /// Use a dispatcher instead of a native socket. Kernel-specific options
+    /// are unavailable and return Unsupported.
+    pub fn from_io(io: Arc<dyn PacketIo>) -> Result<Self> {
+        let local_addr = io.local_addr();
+        if local_addr.port() == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "unbound packet path").into());
+        }
+        Ok(Self {
+            inner: Backend::External(io),
+            local_addr,
+            capabilities: cmsg::Capabilities::PORTABLE,
+        })
+    }
+
+    fn native(&self) -> io::Result<&StdUdpSocket> {
+        match &self.inner {
+            Backend::Native(socket) => Ok(socket),
+            Backend::External(_) => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+
+    /// Returns the external dispatcher, if configured.
+    pub fn packet_io(&self) -> Option<&dyn PacketIo> {
+        match &self.inner {
+            Backend::External(io) => Some(io.as_ref()),
+            Backend::Native(_) => None,
+        }
+    }
+
+    fn external_recv(
+        &self,
+        io: &dyn PacketIo,
+        capacity: usize,
+    ) -> Result<Option<(Vec<u8>, RecvMeta)>> {
+        let Some((bytes, remote)) = io.try_recv()? else {
+            return Ok(None);
+        };
+        let len = bytes.len();
+        if len > capacity {
+            // Discard oversized input without delivering a truncated QUIC packet.
+            return Ok(None);
+        }
+        Ok(Some((
+            bytes,
+            RecvMeta {
+                local: Some(self.local_addr),
+                remote,
+                len,
+                interface: None,
+                ecn: None,
+                segment_size: None,
+            },
+        )))
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
@@ -61,7 +138,7 @@ impl UdpSocket {
     /// Returns a cloned standard UDP socket for runtime integrations that
     /// need native readiness registration without changing the fallback API.
     pub fn try_clone_std(&self) -> Result<StdUdpSocket> {
-        Ok(self.inner.try_clone()?)
+        Ok(self.native()?.try_clone()?)
     }
 
     /// Checks kernel receive readiness without consuming a datagram.
@@ -70,27 +147,27 @@ impl UdpSocket {
     /// Other errors (including truncation on Windows) must be handled by
     /// their normal receive path, rather than interpreted as an empty socket.
     pub fn peek_for_readiness(&self) -> std::io::Result<()> {
-        self.inner.peek_from(&mut [0; 1]).map(|_| ())
+        self.native()?.peek_from(&mut [0; 1]).map(|_| ())
     }
 
     /// Requests the operating-system receive buffer size in bytes.
     pub fn set_recv_buffer_size(&self, size: usize) -> Result<()> {
-        Ok(SockRef::from(&self.inner).set_recv_buffer_size(size)?)
+        Ok(SockRef::from(self.native()?).set_recv_buffer_size(size)?)
     }
 
     /// Returns the effective operating-system receive buffer size in bytes.
     pub fn recv_buffer_size(&self) -> Result<usize> {
-        Ok(SockRef::from(&self.inner).recv_buffer_size()?)
+        Ok(SockRef::from(self.native()?).recv_buffer_size()?)
     }
 
     /// Requests the operating-system send buffer size in bytes.
     pub fn set_send_buffer_size(&self, size: usize) -> Result<()> {
-        Ok(SockRef::from(&self.inner).set_send_buffer_size(size)?)
+        Ok(SockRef::from(self.native()?).set_send_buffer_size(size)?)
     }
 
     /// Returns the effective operating-system send buffer size in bytes.
     pub fn send_buffer_size(&self) -> Result<usize> {
-        Ok(SockRef::from(&self.inner).send_buffer_size()?)
+        Ok(SockRef::from(self.native()?).send_buffer_size()?)
     }
 
     pub const fn ecn_capabilities(&self) -> EcnCapabilities {
@@ -121,10 +198,17 @@ impl UdpSocket {
     /// With Linux GRO enabled, the buffer must fit the aggregate payload.
     /// [`RecvMeta::segment_size`] identifies the individual datagrams.
     pub fn recv(&self, buffer: &mut [u8]) -> Result<Option<RecvMeta>> {
+        if let Some(io) = self.packet_io() {
+            let Some((bytes, meta)) = self.external_recv(io, buffer.len())? else {
+                return Ok(None);
+            };
+            buffer[..meta.len].copy_from_slice(&bytes);
+            return Ok(Some(meta));
+        }
         #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
         {
             Ok(cmsg::recv(
-                &self.inner,
+                self.native()?,
                 #[cfg(windows)]
                 self.capabilities.receive_message,
                 self.local_addr,
@@ -133,7 +217,7 @@ impl UdpSocket {
         }
         #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
         {
-            match self.inner.recv_from(buffer) {
+            match self.native()?.recv_from(buffer) {
                 Ok((len, remote)) => Ok(Some(RecvMeta {
                     local: Some(self.local_addr),
                     remote,
@@ -158,10 +242,62 @@ impl UdpSocket {
         buffer_size: usize,
     ) -> Result<usize> {
         let receive_capacity = batch.adaptive_receive_capacity(max_datagrams);
+        // Each GRO slot requires a full 65,535-byte buffer. Bound scratch
+        // space to 512 KiB per batch, even when each slot holds many packets.
+        #[cfg(target_os = "linux")]
+        let receive_capacity = if self.capabilities.gro {
+            receive_capacity.min(8)
+        } else {
+            receive_capacity
+        };
+        if let Some(io) = self.packet_io() {
+            let mut received = 0;
+            for _ in 0..receive_capacity {
+                match self.external_recv(io, buffer_size) {
+                    Ok(Some((bytes, meta))) => {
+                        batch.push(bytes, meta);
+                        received += 1;
+                    }
+                    Ok(None) => break,
+                    Err(_) if received > 0 => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            batch.record_receive_batch(receive_capacity, received);
+            return Ok(received);
+        }
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        if receive_capacity == 1 {
+            #[cfg(target_os = "linux")]
+            if self.capabilities.gro {
+                // A single kernel message may contain multiple full datagrams.
+                // Reuse the aggregate buffer and apply the caller's limit to
+                // each segment independently, as on the recvmmsg path.
+                let mut buffer = batch.take_gro_buffer();
+                let result = self.recv(&mut buffer);
+                let received = if let Ok(Some(meta)) = &result {
+                    batch.copy_gro_message(&buffer, meta, buffer_size)
+                } else {
+                    0
+                };
+                batch.gro_buffers.push(buffer);
+                batch.record_receive_batch(1, usize::from(result?.is_some()));
+                return Ok(received);
+            }
+            let mut buffer = batch.take_buffer(buffer_size);
+            let received = if let Some(meta) = self.recv(&mut buffer)? {
+                batch.push_received(buffer, meta)
+            } else {
+                batch.recycle_buffer(buffer);
+                0
+            };
+            batch.record_receive_batch(1, received);
+            return Ok(received);
+        }
         #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
         {
             let received = cmsg::recv_batch(
-                &self.inner,
+                self.native()?,
                 #[cfg(windows)]
                 self.capabilities.receive_message,
                 #[cfg(target_os = "linux")]
@@ -171,7 +307,14 @@ impl UdpSocket {
                 receive_capacity,
                 buffer_size,
             )?;
-            batch.record_receive_batch(receive_capacity, received);
+            // Linux GRO can return a whole burst in one recvmmsg slot.
+            // Size the next syscall from occupied slots, while reporting
+            // all individual datagrams to the endpoint.
+            #[cfg(target_os = "linux")]
+            let (received, messages) = received;
+            #[cfg(not(target_os = "linux"))]
+            let messages = received;
+            batch.record_receive_batch(receive_capacity, messages);
             Ok(received)
         }
         #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
@@ -195,10 +338,19 @@ impl UdpSocket {
     }
 
     pub fn send(&self, transmit: &Transmit) -> Result<usize> {
+        if let Some(io) = self.packet_io() {
+            if transmit.segment_size.is_some()
+                || transmit.source.is_some_and(|addr| addr != self.local_addr)
+            {
+                return Err(io::Error::from(io::ErrorKind::Unsupported).into());
+            }
+            io.try_send(transmit.destination, &transmit.contents)?;
+            return Ok(transmit.contents.len());
+        }
         #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
         {
             Ok(cmsg::send(
-                &self.inner,
+                self.native()?,
                 #[cfg(windows)]
                 self.capabilities.receive_message,
                 self.local_addr,
@@ -208,35 +360,44 @@ impl UdpSocket {
         #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
         {
             Ok(self
-                .inner
+                .native()?
                 .send_to(&transmit.contents, transmit.destination)?)
         }
     }
 
     pub fn send_batch(&self, batch: &BatchSend) -> Result<usize> {
         #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
-        {
-            Ok(cmsg::send_batch(
-                &self.inner,
+        if self.packet_io().is_none() && batch.len() != 1 {
+            return Ok(cmsg::send_batch(
+                self.native()?,
                 #[cfg(windows)]
                 self.capabilities.receive_message,
+                #[cfg(windows)]
+                self.capabilities.gso,
                 self.local_addr,
                 batch,
-            )?)
+            )?);
         }
-        #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
-        {
-            let mut sent = 0;
-            for transmit in batch.iter() {
+        let mut sent = 0;
+        for transmit in batch.iter() {
+            loop {
                 match self.send(transmit) {
-                    Ok(_) => sent += 1,
-                    Err(UdpError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) if sent > 0 => break,
+                    Ok(_) => {
+                        sent += 1;
+                        break;
+                    }
+                    Err(UdpError::Io(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                        continue;
+                    }
+                    Err(UdpError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                        return Ok(sent);
+                    }
+                    Err(_) if sent > 0 => return Ok(sent),
                     Err(error) => return Err(error),
                 }
             }
-            Ok(sent)
         }
+        Ok(sent)
     }
 }
 

@@ -212,54 +212,45 @@ mod platform {
         batch: &mut BatchRecv,
         max_datagrams: usize,
         buffer_size: usize,
-    ) -> io::Result<usize> {
-        let count = max_datagrams.min(if gro { 32 } else { libc::c_uint::MAX as usize });
+    ) -> io::Result<(usize, usize)> {
+        let count = max_datagrams.min(libc::c_uint::MAX as usize);
         if count == 0 {
-            return Ok(0);
+            return Ok((0, 0));
         }
 
-        let mut buffers = (0..count)
-            .map(|_| {
-                if gro {
-                    // GRO returns multiple wire datagrams in one kernel message.
-                    batch
-                        .gro_buffers
-                        .pop()
-                        .unwrap_or_else(|| vec![0; u16::MAX as usize])
-                } else {
-                    batch.take_buffer(buffer_size)
-                }
-            })
-            .collect::<SmallVec<[Vec<u8>; 32]>>();
-        let mut remotes = (0..count)
-            .map(|_| MaybeUninit::<libc::sockaddr_storage>::zeroed())
-            .collect::<SmallVec<[MaybeUninit<libc::sockaddr_storage>; 32]>>();
+        let mut buffers = SmallVec::<[Vec<u8>; 32]>::new();
+        buffers.extend((0..count).map(|_| {
+            if gro {
+                // GRO returns multiple wire datagrams in one kernel message.
+                batch.take_gro_buffer()
+            } else {
+                batch.take_buffer(buffer_size)
+            }
+        }));
+        let mut remotes = SmallVec::<[MaybeUninit<libc::sockaddr_storage>; 32]>::new();
+        remotes.extend((0..count).map(|_| MaybeUninit::<libc::sockaddr_storage>::zeroed()));
         // Ancillary storage is an output buffer. The kernel initializes the
         // bytes described by msg_controllen before recv_meta reads them.
-        let mut controls = (0..count)
-            .map(|_| MaybeUninit::<[usize; CONTROL_WORDS]>::uninit())
-            .collect::<SmallVec<[MaybeUninit<[usize; CONTROL_WORDS]>; 32]>>();
-        let mut iovecs = buffers
-            .iter_mut()
-            .map(|buffer| libc::iovec {
-                iov_base: buffer.as_mut_ptr().cast(),
-                iov_len: buffer.len(),
-            })
-            .collect::<SmallVec<[libc::iovec; 32]>>();
-        let mut messages = (0..count)
-            .map(|index| libc::mmsghdr {
-                msg_hdr: libc::msghdr {
-                    msg_name: remotes[index].as_mut_ptr().cast(),
-                    msg_namelen: mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t,
-                    msg_iov: ptr::from_mut(&mut iovecs[index]),
-                    msg_iovlen: 1,
-                    msg_control: controls[index].as_mut_ptr().cast(),
-                    msg_controllen: mem::size_of::<[usize; CONTROL_WORDS]>() as _,
-                    msg_flags: 0,
-                },
-                msg_len: 0,
-            })
-            .collect::<SmallVec<[libc::mmsghdr; 32]>>();
+        let mut controls = SmallVec::<[MaybeUninit<[usize; CONTROL_WORDS]>; 32]>::new();
+        controls.extend((0..count).map(|_| MaybeUninit::<[usize; CONTROL_WORDS]>::uninit()));
+        let mut iovecs = SmallVec::<[libc::iovec; 32]>::new();
+        iovecs.extend(buffers.iter_mut().map(|buffer| libc::iovec {
+            iov_base: buffer.as_mut_ptr().cast(),
+            iov_len: buffer.len(),
+        }));
+        let mut messages = SmallVec::<[libc::mmsghdr; 32]>::new();
+        messages.extend((0..count).map(|index| libc::mmsghdr {
+            msg_hdr: libc::msghdr {
+                msg_name: remotes[index].as_mut_ptr().cast(),
+                msg_namelen: mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t,
+                msg_iov: ptr::from_mut(&mut iovecs[index]),
+                msg_iovlen: 1,
+                msg_control: controls[index].as_mut_ptr().cast(),
+                msg_controllen: mem::size_of::<[usize; CONTROL_WORDS]>() as _,
+                msg_flags: 0,
+            },
+            msg_len: 0,
+        }));
 
         let received = unsafe {
             libc::recvmmsg(
@@ -280,7 +271,7 @@ mod platform {
                 }
             }
             return if error.kind() == io::ErrorKind::WouldBlock {
-                Ok(0)
+                Ok((0, 0))
             } else {
                 Err(error)
             };
@@ -293,13 +284,7 @@ mod platform {
             let len = (messages[index].msg_len as usize).min(buffers[index].len());
             let meta = recv_meta(bound_local, &messages[index].msg_hdr, &remote, len)?;
             if gro {
-                let stride = meta
-                    .segment_size
-                    .filter(|&size| size != 0)
-                    .unwrap_or(len)
-                    .max(1);
-                datagrams +=
-                    batch.copy_segments(&buffers[index][..len], &meta, stride, buffer_size);
+                datagrams += batch.copy_gro_message(&buffers[index], &meta, buffer_size);
             } else {
                 let buffer = mem::take(&mut buffers[index]);
                 datagrams += batch.push_received(buffer, meta);
@@ -312,7 +297,7 @@ mod platform {
                 batch.recycle_buffer(buffer);
             }
         }
-        Ok(datagrams)
+        Ok((datagrams, received))
     }
 
     #[cfg(target_vendor = "apple")]
@@ -328,36 +313,30 @@ mod platform {
             return Ok(0);
         }
 
-        let mut buffers = (0..count)
-            .map(|_| batch.take_buffer(buffer_size))
-            .collect::<SmallVec<[Vec<u8>; 32]>>();
-        let mut remotes = (0..count)
-            .map(|_| MaybeUninit::<libc::sockaddr_storage>::zeroed())
-            .collect::<SmallVec<[MaybeUninit<libc::sockaddr_storage>; 32]>>();
+        let mut buffers = SmallVec::<[Vec<u8>; 32]>::new();
+        buffers.extend((0..count).map(|_| batch.take_buffer(buffer_size)));
+        let mut remotes = SmallVec::<[MaybeUninit<libc::sockaddr_storage>; 32]>::new();
+        remotes.extend((0..count).map(|_| MaybeUninit::<libc::sockaddr_storage>::zeroed()));
         // Ancillary storage is an output buffer. The kernel initializes the
         // bytes described by msg_controllen before recv_meta reads them.
-        let mut controls = (0..count)
-            .map(|_| MaybeUninit::<[usize; CONTROL_WORDS]>::uninit())
-            .collect::<SmallVec<[MaybeUninit<[usize; CONTROL_WORDS]>; 32]>>();
-        let mut iovecs = buffers
-            .iter_mut()
-            .map(|buffer| libc::iovec {
-                iov_base: buffer.as_mut_ptr().cast(),
-                iov_len: buffer.len(),
-            })
-            .collect::<SmallVec<[libc::iovec; 32]>>();
-        let mut messages = (0..count)
-            .map(|index| MessageHeader {
-                msg_name: remotes[index].as_mut_ptr().cast(),
-                msg_namelen: mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t,
-                msg_iov: ptr::from_mut(&mut iovecs[index]),
-                msg_iovlen: 1,
-                msg_control: controls[index].as_mut_ptr().cast(),
-                msg_controllen: mem::size_of::<[usize; CONTROL_WORDS]>() as libc::socklen_t,
-                msg_flags: 0,
-                msg_datalen: 0,
-            })
-            .collect::<SmallVec<[MessageHeader; 32]>>();
+        let mut controls = SmallVec::<[MaybeUninit<[usize; CONTROL_WORDS]>; 32]>::new();
+        controls.extend((0..count).map(|_| MaybeUninit::<[usize; CONTROL_WORDS]>::uninit()));
+        let mut iovecs = SmallVec::<[libc::iovec; 32]>::new();
+        iovecs.extend(buffers.iter_mut().map(|buffer| libc::iovec {
+            iov_base: buffer.as_mut_ptr().cast(),
+            iov_len: buffer.len(),
+        }));
+        let mut messages = SmallVec::<[MessageHeader; 32]>::new();
+        messages.extend((0..count).map(|index| MessageHeader {
+            msg_name: remotes[index].as_mut_ptr().cast(),
+            msg_namelen: mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t,
+            msg_iov: ptr::from_mut(&mut iovecs[index]),
+            msg_iovlen: 1,
+            msg_control: controls[index].as_mut_ptr().cast(),
+            msg_controllen: mem::size_of::<[usize; CONTROL_WORDS]>() as libc::socklen_t,
+            msg_flags: 0,
+            msg_datalen: 0,
+        }));
 
         let received = unsafe {
             recvmsg_x(
@@ -544,38 +523,34 @@ mod platform {
             return Ok(0);
         }
 
-        let transmits = batch
-            .iter()
-            .take(count)
-            .collect::<SmallVec<[&Transmit; 32]>>();
-        let destinations = transmits
-            .iter()
-            .map(|transmit| socket2::SockAddr::from(transmit.destination))
-            .collect::<SmallVec<[socket2::SockAddr; 32]>>();
-        let mut iovecs = transmits
-            .iter()
-            .map(|transmit| libc::iovec {
-                iov_base: transmit.contents.as_ptr().cast_mut().cast(),
-                iov_len: transmit.contents.len(),
-            })
-            .collect::<SmallVec<[libc::iovec; 32]>>();
-        let mut controls = (0..count)
-            .map(|_| [0usize; CONTROL_WORDS])
-            .collect::<SmallVec<[[usize; CONTROL_WORDS]; 32]>>();
-        let mut messages = (0..count)
-            .map(|index| libc::mmsghdr {
-                msg_hdr: libc::msghdr {
-                    msg_name: destinations[index].as_ptr().cast_mut().cast(),
-                    msg_namelen: destinations[index].len(),
-                    msg_iov: ptr::from_mut(&mut iovecs[index]),
-                    msg_iovlen: 1,
-                    msg_control: controls[index].as_mut_ptr().cast(),
-                    msg_controllen: 0,
-                    msg_flags: 0,
-                },
-                msg_len: 0,
-            })
-            .collect::<SmallVec<[libc::mmsghdr; 32]>>();
+        let mut transmits = SmallVec::<[&Transmit; 32]>::new();
+        transmits.extend(batch.iter().take(count));
+        let mut destinations = SmallVec::<[socket2::SockAddr; 32]>::new();
+        destinations.extend(
+            transmits
+                .iter()
+                .map(|transmit| socket2::SockAddr::from(transmit.destination)),
+        );
+        let mut iovecs = SmallVec::<[libc::iovec; 32]>::new();
+        iovecs.extend(transmits.iter().map(|transmit| libc::iovec {
+            iov_base: transmit.contents.as_ptr().cast_mut().cast(),
+            iov_len: transmit.contents.len(),
+        }));
+        let mut controls = SmallVec::<[[usize; CONTROL_WORDS]; 32]>::new();
+        controls.extend((0..count).map(|_| [0usize; CONTROL_WORDS]));
+        let mut messages = SmallVec::<[libc::mmsghdr; 32]>::new();
+        messages.extend((0..count).map(|index| libc::mmsghdr {
+            msg_hdr: libc::msghdr {
+                msg_name: destinations[index].as_ptr().cast_mut().cast(),
+                msg_namelen: destinations[index].len(),
+                msg_iov: ptr::from_mut(&mut iovecs[index]),
+                msg_iovlen: 1,
+                msg_control: controls[index].as_mut_ptr().cast(),
+                msg_controllen: 0,
+                msg_flags: 0,
+            },
+            msg_len: 0,
+        }));
 
         for (index, transmit) in transmits.iter().enumerate() {
             add_send_controls(
@@ -621,24 +596,21 @@ mod platform {
             return Ok(0);
         }
 
-        let transmits = batch
-            .iter()
-            .take(count)
-            .collect::<SmallVec<[&Transmit; 32]>>();
-        let destinations = transmits
-            .iter()
-            .map(|transmit| socket2::SockAddr::from(transmit.destination))
-            .collect::<SmallVec<[socket2::SockAddr; 32]>>();
-        let mut iovecs = transmits
-            .iter()
-            .map(|transmit| libc::iovec {
-                iov_base: transmit.contents.as_ptr().cast_mut().cast(),
-                iov_len: transmit.contents.len(),
-            })
-            .collect::<SmallVec<[libc::iovec; 32]>>();
-        let mut controls = (0..count)
-            .map(|_| [0usize; CONTROL_WORDS])
-            .collect::<SmallVec<[[usize; CONTROL_WORDS]; 32]>>();
+        let mut transmits = SmallVec::<[&Transmit; 32]>::new();
+        transmits.extend(batch.iter().take(count));
+        let mut destinations = SmallVec::<[socket2::SockAddr; 32]>::new();
+        destinations.extend(
+            transmits
+                .iter()
+                .map(|transmit| socket2::SockAddr::from(transmit.destination)),
+        );
+        let mut iovecs = SmallVec::<[libc::iovec; 32]>::new();
+        iovecs.extend(transmits.iter().map(|transmit| libc::iovec {
+            iov_base: transmit.contents.as_ptr().cast_mut().cast(),
+            iov_len: transmit.contents.len(),
+        }));
+        let mut controls = SmallVec::<[[usize; CONTROL_WORDS]; 32]>::new();
+        controls.extend((0..count).map(|_| [0usize; CONTROL_WORDS]));
         let mut messages = SmallVec::<[MessageHeader; 32]>::new();
         for index in 0..count {
             let mut standard: libc::msghdr = unsafe { mem::zeroed() };
