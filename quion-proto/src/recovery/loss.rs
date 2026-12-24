@@ -494,44 +494,37 @@ impl LossDetector {
             .checked_sub(PACKET_THRESHOLD)
             .map_or(0, |packet_number| packet_number + 1);
         let mut lost = Vec::new();
-        let sent = &self.space(level).sent;
-
-        // Every packet below this boundary is lost by packet threshold. Only
-        // the two packet numbers immediately preceding the largest ACK can
-        // additionally be lost by time threshold, so do not scan newer
-        // outstanding packets on every ACK.
-        lost.extend(
-            sent.before(packet_threshold_end)
-                .filter(|packet| packet.ack_eliciting)
-                .map(|packet| LossEvent {
+        let space = self.space_mut(level);
+        let mut record_loss = |packet: SentPacket| {
+            if packet.ack_eliciting {
+                lost.push(LossEvent {
                     level: packet.level,
                     packet_number: packet.packet_number,
                     bytes: packet.bytes,
                     sent_at: packet.sent_at,
-                }),
-        );
-        for packet_number in packet_threshold_end..largest_acked {
-            let Some(packet) = sent.get(&packet_number) else {
-                continue;
-            };
-            if packet.ack_eliciting && now.duration_since(packet.sent_at) >= time_threshold {
-                lost.push(LossEvent {
-                    level: packet.level,
-                    packet_number,
-                    bytes: packet.bytes,
-                    sent_at: packet.sent_at,
                 });
+            }
+        };
+
+        // Retire the entire prefix, including missing ACK-only packets. These
+        // are not in flight, but leaving even one behind pins the dense window.
+        while let Some(packet) = space.sent.pop_before(packet_threshold_end) {
+            record_loss(packet);
+        }
+        // Only the two preceding packet numbers can still cross the time threshold.
+        for packet_number in packet_threshold_end..largest_acked {
+            if space.sent.get(&packet_number).is_some_and(|packet| {
+                packet.ack_eliciting && now.duration_since(packet.sent_at) >= time_threshold
+            }) && let Some(packet) = space.sent.remove(&packet_number)
+            {
+                record_loss(packet);
             }
         }
 
-        let space = self.space_mut(level);
         let removed_last_ack_eliciting = space.last_ack_eliciting.is_some_and(|last| {
             lost.iter()
                 .any(|event| event.packet_number == last.packet_number)
         });
-        for event in &lost {
-            space.sent.remove(&event.packet_number);
-        }
         if removed_last_ack_eliciting {
             space.refresh_last_ack_eliciting();
         }
@@ -588,7 +581,7 @@ impl LossDetector {
 
     fn base_pto_duration(&self) -> Duration {
         self.smoothed_rtt
-            .saturating_add(self.rttvar.mul_f64(4.0).max(Duration::from_millis(1)))
+            .saturating_add(self.rttvar.saturating_mul(4).max(Duration::from_millis(1)))
     }
 
     fn pto_duration(&self) -> Duration {
@@ -608,6 +601,16 @@ impl LossDetector {
     }
 
     fn pto_deadline(&self) -> Option<(EncryptionLevel, Instant)> {
+        // Once the handshake spaces are quiet, only the application
+        // packet can arm a probe. Preserve its actual protection level.
+        if self.initial.last_ack_eliciting.is_none() && self.handshake.last_ack_eliciting.is_none()
+        {
+            let packet = self.application_data.last_ack_eliciting?;
+            return Some((
+                packet.level,
+                packet.sent_at + self.application_pto_duration(self.handshake_confirmed),
+            ));
+        }
         let pto = self.pto_duration();
         [
             (EncryptionLevel::Initial, self.initial.next_pto(pto)),
@@ -623,7 +626,8 @@ impl LossDetector {
     }
 
     fn loss_deadline(&self) -> Option<(EncryptionLevel, Instant)> {
-        let threshold = self.loss_delay();
+        // All spaces share the same loss delay. Only compute it when
+        // there is an outstanding packet below a newer acknowledgment.
         [
             EncryptionLevel::Initial,
             EncryptionLevel::Handshake,
@@ -637,10 +641,10 @@ impl LossDetector {
                 .sent
                 .before(largest_acked)
                 .find(|packet| packet.ack_eliciting)
-                .map(|packet| packet.sent_at + threshold)
-                .map(|deadline| (level, deadline))
+                .map(|packet| (level, packet.sent_at))
         })
-        .min_by_key(|(_, deadline)| *deadline)
+        .min_by_key(|(_, sent_at)| *sent_at)
+        .map(|(level, sent_at)| (level, sent_at + self.loss_delay()))
     }
 
     fn loss_delay(&self) -> Duration {
@@ -773,9 +777,25 @@ impl SentPacketSlots {
 
     fn values(&self) -> SentPacketValues<'_> {
         match self.sparse.as_ref() {
-            Some(sparse) => SentPacketValues::Sparse(sparse.values()),
+            Some(sparse) => SentPacketValues::Sparse(sparse.range(..)),
             None => SentPacketValues::Dense(self.slots.iter()),
         }
+    }
+
+    fn pop_before(&mut self, end: u64) -> Option<SentPacket> {
+        if let Some(sparse) = self.sparse.as_mut() {
+            if *sparse.first_key_value()?.0 >= end {
+                return None;
+            }
+            return sparse.pop_first().map(|(_, packet)| packet);
+        }
+        if self.base >= end {
+            return None;
+        }
+        let packet = self.slots.pop_front()?;
+        self.base += 1;
+        self.trim_empty_edges();
+        packet
     }
 
     fn before(&self, end: u64) -> impl Iterator<Item = &SentPacket> {
@@ -784,10 +804,19 @@ impl SentPacketSlots {
     }
 
     fn packet_numbers_in_range(&self, start: u64, end: u64) -> impl Iterator<Item = u64> + '_ {
-        self.values()
-            .skip_while(move |packet| packet.packet_number < start)
-            .take_while(move |packet| packet.packet_number <= end)
-            .map(|packet| packet.packet_number)
+        // ACK ranges arrive in descending order. Seek directly to each one,
+        // even when most of the frame describes already retired packets.
+        let packets = match &self.sparse {
+            Some(sparse) => SentPacketValues::Sparse(sparse.range(start..=end)),
+            None => {
+                let offset =
+                    |pn: u64| pn.saturating_sub(self.base).min(self.slots.len() as u64) as usize;
+                let first = offset(start);
+                let last = offset(end.saturating_add(1));
+                SentPacketValues::Dense(self.slots.range(first..last))
+            }
+        };
+        packets.map(|packet| packet.packet_number)
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&SentPacket) -> bool) {
@@ -837,7 +866,7 @@ impl SentPacketSlots {
 
 enum SentPacketValues<'a> {
     Dense(std::collections::vec_deque::Iter<'a, Option<SentPacket>>),
-    Sparse(std::collections::btree_map::Values<'a, u64, SentPacket>),
+    Sparse(std::collections::btree_map::Range<'a, u64, SentPacket>),
 }
 
 impl<'a> Iterator for SentPacketValues<'a> {
@@ -846,7 +875,7 @@ impl<'a> Iterator for SentPacketValues<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Dense(iter) => iter.find_map(Option::as_ref),
-            Self::Sparse(iter) => iter.next(),
+            Self::Sparse(iter) => iter.next().map(|(_, packet)| packet),
         }
     }
 }
@@ -1570,6 +1599,51 @@ mod tests {
     }
 
     #[test]
+    fn retired_ack_only_gaps_never_generate_loss_or_duplicate_credit() {
+        let now = Instant::now();
+        let level = EncryptionLevel::OneRtt;
+        for high in [10, 1_000_000] {
+            let mut loss = LossDetector::new();
+            for (pn, eliciting) in [
+                (0, false),
+                (1, true),
+                (high - 3, false),
+                (high - 2, true),
+                (high - 1, false),
+                (high, true),
+                (high + 1, true),
+            ] {
+                loss.on_packet_sent(level, pn, 100, eliciting, now);
+            }
+            let ack = |largest, range| Frame::Ack {
+                largest: VarInt::new(largest).unwrap(),
+                first_range: VarInt::new(range).unwrap(),
+                delay: VarInt::ZERO,
+                ranges: Default::default(),
+                ecn: None,
+            };
+            let outcome = loss.on_ack_frame(level, &ack(high, 0), now);
+            assert_eq!(outcome.acked_bytes, 100);
+            assert_eq!(outcome.lost_packets.len(), 1);
+            assert_eq!(outcome.lost_packets[0].packet_number, 1);
+            assert_eq!(loss.bytes_in_flight(), 200);
+            let late = loss.on_ack_frame(level, &ack(high - 3, high - 3), now);
+            assert!(late.newly_acked_packets.is_empty());
+            assert!(late.lost_packets.is_empty());
+            assert!(late.rtt_sample.is_none());
+            assert_eq!(loss.bytes_in_flight(), 200);
+            let rest = loss.on_ack_frame(level, &ack(high + 1, high + 1), now);
+            assert_eq!(
+                &rest.acked_packet_numbers[..],
+                &[high - 2, high - 1, high + 1]
+            );
+            assert_eq!(rest.acked_bytes, 200);
+            assert_eq!(loss.bytes_in_flight(), 0);
+            assert!(loss.timeout().is_none());
+        }
+    }
+
+    #[test]
     fn pto_survives_many_ack_only_gaps_and_ack_cycles() {
         let start = Instant::now();
         let mut loss = LossDetector::new();
@@ -1593,6 +1667,10 @@ mod tests {
                 sent_at + Duration::from_micros(5),
             );
         }
+
+        let sent = &loss.application_data.sent;
+        assert!(sent.sparse.is_none());
+        assert!(sent.slots.len() <= 3, "missing ACKs pinned the send window");
 
         let final_sent_at = start + Duration::from_millis(20);
         loss.on_packet_sent(EncryptionLevel::OneRtt, 2_000, 100, true, final_sent_at);
