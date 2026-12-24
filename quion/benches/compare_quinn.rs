@@ -59,14 +59,13 @@ impl AllocationSnapshot {
         #[cfg(not(debug_assertions))]
         {
             let stats = GLOBAL_ALLOCATOR.stats();
-            let live_bytes = stats.bytes_allocated as i128 + stats.bytes_reallocated as i128
-                - stats.bytes_deallocated as i128;
+            // stats_alloc includes realloc growth in bytes_allocated and
+            // shrinkage in bytes_deallocated. Its bytes_reallocated field
+            // reports the same delta separately.
+            let live_bytes = stats.bytes_allocated as i128 - stats.bytes_deallocated as i128;
             Self {
                 count: (stats.allocations + stats.reallocations) as u64,
-                bytes: stats
-                    .bytes_allocated
-                    .saturating_add(stats.bytes_reallocated.max(0) as usize)
-                    as u64,
+                bytes: stats.bytes_allocated as u64,
                 live_bytes,
             }
         }
