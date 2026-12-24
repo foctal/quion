@@ -150,7 +150,7 @@ pub struct StreamSchedulerConfig {
 impl Default for StreamSchedulerConfig {
     fn default() -> Self {
         Self {
-            max_frame_data: 1200,
+            max_frame_data: 1_200 - STREAM_PACKET_OVERHEAD_BUDGET,
         }
     }
 }
@@ -164,8 +164,15 @@ struct SendStreamState {
     blocked_at: Option<u64>,
     stopped_error: Option<VarInt>,
     reliable_reset: Option<(VarInt, u64, u64)>,
+    outstanding_packets: usize,
     fin_acked: bool,
     reliable_reset_acked: bool,
+}
+
+impl Default for SendStreamState {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl SendStreamState {
@@ -178,6 +185,7 @@ impl SendStreamState {
             blocked_at: None,
             stopped_error: None,
             reliable_reset: None,
+            outstanding_packets: 0,
             fin_acked: false,
             reliable_reset_acked: false,
         }
@@ -252,7 +260,8 @@ pub struct Connection {
     sent_stream: BTreeMap<(EncryptionLevel, u64), Frame>,
     sent_stream_bytes: usize,
     recycled_stream_payloads: Vec<Vec<u8>>,
-    send_streams: BTreeMap<StreamId, SendStreamState>,
+    send_streams: BTreeMap<StreamId, Box<SendStreamState>>,
+    spare_send: crate::streams::StreamSpares<SendStreamState, 16>,
     closed_send_streams: [RangeSet; 4],
     max_stream_metadata_entries: usize,
     send_flow: SendFlowController,
@@ -330,6 +339,7 @@ impl Default for Connection {
             sent_stream_bytes: 0,
             recycled_stream_payloads: Vec::new(),
             send_streams: BTreeMap::new(),
+            spare_send: Default::default(),
             closed_send_streams: std::array::from_fn(|_| RangeSet::default()),
             max_stream_metadata_entries: 16_384,
             send_flow: SendFlowController::new(0),
@@ -665,8 +675,13 @@ impl Connection {
             .retain(|(packet_level, _), _| *packet_level != level);
         self.sent_control
             .retain(|(packet_level, _), _| *packet_level != level);
-        self.sent_stream
-            .retain(|(packet_level, _), _| *packet_level != level);
+        self.sent_stream.retain(|(packet_level, _), frame| {
+            if *packet_level != level {
+                return true;
+            }
+            Self::release_stream_packet(&mut self.send_streams, frame);
+            false
+        });
         self.sent_stream_bytes = self.sent_stream.values().map(frame_payload_len).sum();
         self.send_acks.retain(|ack| ack.level != level);
         self.sync_congestion_stats();
@@ -716,7 +731,7 @@ impl Connection {
             let restored = self
                 .send_streams
                 .entry(stream_id)
-                .or_insert_with(|| SendStreamState::new(0))
+                .or_insert_with(|| self.spare_send.take())
                 .buffer
                 .restore_frame(offset.into_inner(), data);
             if restored {
@@ -751,6 +766,11 @@ impl Connection {
 
     pub fn handle_event(&mut self, event: Event, _now: Instant) -> Result<Effects> {
         let mut effects = Effects::default();
+        self.apply_event(event, &mut effects)?;
+        Ok(effects)
+    }
+
+    fn apply_event(&mut self, event: Event, effects: &mut Effects) -> Result<()> {
         match event {
             Event::ApplicationClose => {
                 self.closed = true;
@@ -811,7 +831,7 @@ impl Connection {
                     });
             }
         }
-        Ok(effects)
+        Ok(())
     }
 
     pub fn recv(&mut self, packet: &[u8], _meta: RecvMeta, _now: Instant) -> Result<Effects> {
@@ -837,12 +857,7 @@ impl Connection {
             if consumed == 0 || consumed > payload.len() {
                 return Err(crate::error::CodecError::MalformedFrame);
             }
-            effects.extend(self.handle_frame_with_datagram_size(
-                level,
-                frame,
-                now,
-                Some(consumed),
-            )?);
+            self.apply_frame(level, frame, now, Some(consumed), &mut effects)?;
             payload = &payload[consumed..];
         }
         Ok(effects)
@@ -855,16 +870,21 @@ impl Connection {
         now: Instant,
     ) -> Result<Effects> {
         let size = matches!(frame, Frame::Datagram { .. }).then(|| frame.encoded_len());
-        self.handle_frame_with_datagram_size(level, frame, now, size)
+        let mut effects = Effects::default();
+        self.apply_frame(level, frame, now, size, &mut effects)?;
+        Ok(effects)
     }
 
-    fn handle_frame_with_datagram_size(
+    // Accumulate frame and application events directly in the packet's
+    // output. Each frame still passes through the same validation steps.
+    fn apply_frame(
         &mut self,
         level: EncryptionLevel,
         frame: Frame,
         now: Instant,
         size: Option<usize>,
-    ) -> Result<Effects> {
+        effects: &mut Effects,
+    ) -> Result<()> {
         if matches!(frame, Frame::Datagram { .. }) {
             self.validate_datagram_size(size)?;
         }
@@ -881,7 +901,6 @@ impl Connection {
             ));
         }
         let dispatched_frame = frame_requires_connection_event(&frame).then(|| frame.clone());
-        let mut effects = Effects::default();
         match frame {
             Frame::Padding => {}
             Frame::Ping => {}
@@ -915,36 +934,36 @@ impl Connection {
                     largest_acked: largest.into_inner(),
                     ack_range_count: ranges.len().saturating_add(1),
                 });
-                effects.extend(self.handle_ack_outcome(level, outcome, now))
+                self.handle_ack_outcome(level, outcome, now, effects)
             }
-            Frame::Crypto { offset, data } => effects.extend(self.handle_event(
+            Frame::Crypto { offset, data } => self.apply_event(
                 Event::CryptoFrame {
                     level,
                     offset: offset.into_inner(),
                     data,
                 },
-                now,
-            )?),
+                effects,
+            )?,
             Frame::Stream {
                 stream_id,
                 offset,
                 fin,
                 data,
-            } => effects.extend(self.handle_event(
+            } => self.apply_event(
                 Event::Stream {
                     stream_id: StreamId(stream_id),
                     offset: offset.into_inner(),
                     fin,
                     data,
                 },
-                now,
-            )?),
+                effects,
+            )?,
             Frame::Datagram { data } => {
                 trace!(len = data.len(), "processing datagram frame");
-                effects.extend(self.handle_event(Event::Datagram(data), now)?);
+                self.apply_event(Event::Datagram(data), effects)?;
             }
             Frame::ConnectionClose { .. } | Frame::ApplicationClose { .. } => {
-                effects.extend(self.handle_event(Event::ApplicationClose, now)?);
+                self.apply_event(Event::ApplicationClose, effects)?;
             }
             Frame::MaxStreamData { stream_id, maximum } => {
                 if !self.peer_can_stop_sending(StreamId(stream_id)) {
@@ -1169,7 +1188,7 @@ impl Connection {
                     .largest_ack_frequency_sequence
                     .is_some_and(|largest| sequence.into_inner() <= largest)
                 {
-                    return Ok(effects);
+                    return Ok(());
                 }
                 let requested_max_ack_delay =
                     Duration::from_micros(requested_max_ack_delay.into_inner());
@@ -1225,7 +1244,7 @@ impl Connection {
                 .connection_events
                 .push(ConnectionEvent::FrameReceived(frame));
         }
-        Ok(effects)
+        Ok(())
     }
 
     pub fn poll_transmit(&mut self, now: Instant) -> Option<Transmit> {
@@ -1322,23 +1341,63 @@ impl Connection {
         let Some((frame, ack_eliciting, send_at)) = self.poll_frame_for_transmit(now) else {
             return Ok(None);
         };
-        if ack_eliciting && !self.can_send_one_rtt((frame.encoded_len() + 64) as u64) {
+        let budget = frame.encoded_len() + STREAM_PACKET_OVERHEAD_BUDGET;
+        if ack_eliciting && !self.can_send_one_rtt(budget as u64) {
             self.requeue_frame_front(frame);
             return Ok(None);
         }
-        let packet = builder.build_one_rtt(keys, core::slice::from_ref(&frame))?;
+        // When the next received packet would force an ACK, use space
+        // in an immediately sendable STREAM packet. Never wait for data
+        // or put an ACK behind pacing or congestion control.
+        let extra_ack = if self.one_rtt_ack_deadline.is_some()
+            && self.one_rtt_ack_eliciting_since_last_ack >= self.ack_eliciting_threshold
+            && matches!(frame, Frame::Stream { .. })
+            && send_at.is_none_or(|at| at <= now)
+            && budget < usize::from(self.mtud.current_mtu())
+            && let Some(ack) = self.take_one_rtt_ack_frame(now)
+        {
+            let combined = budget + ack.frame.encoded_len();
+            if combined <= usize::from(self.mtud.current_mtu())
+                && self.can_send_one_rtt(combined as u64)
+            {
+                Some(ack.frame)
+            } else {
+                self.queue_ack_front(ack);
+                None
+            }
+        } else {
+            None
+        };
+        let contains_ack = extra_ack.is_some() || matches!(frame, Frame::Ack { .. });
+        let (frame, packet) = if let Some(ack) = extra_ack {
+            let frames = [ack, frame];
+            let packet = builder.build_one_rtt(keys, &frames)?;
+            let [_, frame] = frames;
+            (frame, packet)
+        } else {
+            let packet = builder.build_one_rtt(keys, core::slice::from_ref(&frame))?;
+            (frame, packet)
+        };
         if ack_eliciting && !self.can_send_one_rtt(packet.len() as u64) {
             self.requeue_frame_front(frame);
             return Ok(None);
         }
-        let contains_ack = matches!(frame, Frame::Ack { .. });
         let path_probe = matches!(frame, Frame::PathChallenge(_) | Frame::PathResponse(_));
         let path_response = if let Frame::PathResponse(data) = &frame {
             Some(*data)
         } else {
             None
         };
-        let datagram = matches!(frame, Frame::Datagram { .. });
+        // Only continue past a queued ACK for application data. Ending
+        // the batch before other control traffic lets the driver reuse
+        // the ACK's packet buffer for the next control packet.
+        let batchable = matches!(frame, Frame::Datagram { .. } | Frame::Stream { .. })
+            || (matches!(frame, Frame::Ack { .. })
+                && self.send_acks.is_empty()
+                && self.send_control.is_empty()
+                && (!self.send_datagrams.is_empty()
+                    || !self.send_retransmit_streams.is_empty()
+                    || !self.stream_schedule.is_empty()));
         self.commit_frame_transmit(
             EncryptionLevel::OneRtt,
             frame,
@@ -1356,7 +1415,7 @@ impl Connection {
                 path_probe,
                 path_response,
             },
-            datagram,
+            batchable,
         )))
     }
 
@@ -1389,20 +1448,20 @@ impl Connection {
         transmits: &mut Vec<Transmit>,
     ) -> Result<()> {
         transmits.clear();
-        transmits.reserve(max_transmits);
+        // The caller supplies a work limit, not a size hint. Grow only
+        // for queued packets and reuse the capacity on subsequent polls.
         for _ in 0..max_transmits {
-            let Some((transmit, datagram)) =
+            let Some((transmit, batchable)) =
                 self.poll_protected_one_rtt_transmit_inner(builder, keys, now)?
             else {
                 break;
             };
             let pacing_blocked = transmit.send_at.is_some_and(|send_at| send_at > now);
-            let full_sized = transmit.contents.len() >= self.scheduler.max_frame_data;
             transmits.push(transmit);
-            // Keep latency-sensitive control frames and stream tails out of an
-            // eagerly committed batch. Full-sized data packets are the case
-            // where amortizing the protocol lock materially improves throughput.
-            if pacing_blocked || (!full_sized && !datagram) {
+            // Stop before sealing a future packet behind a ready burst.
+            // The next poll can combine it with newly eligible data. A
+            // paced first packet still carries the driver's wake deadline.
+            if pacing_blocked || !batchable || self.congestion.pacing_blocked() {
                 break;
             }
         }
@@ -1490,11 +1549,12 @@ impl Connection {
         let stream = self
             .send_streams
             .entry(stream_id)
-            .or_insert_with(|| SendStreamState::new(0));
+            .or_insert_with(|| self.spare_send.take());
         let offset = stream.buffer.next_offset() + stream.buffer.queued_len() as u64;
         trace!(offset, len = data.len(), "queueing stream bytes");
-        let written = stream.buffer.write(data)?;
-        self.pending_send_streams.insert(stream_id);
+        let written = stream
+            .buffer
+            .write_aligned(data, self.scheduler.max_frame_data)?;
         self.send_buffered_stream_data = self.send_buffered_stream_data.saturating_add(written);
         self.qlog_events.push(QlogEvent::StreamDataQueued {
             stream_id: stream_id.0.into_inner(),
@@ -1502,7 +1562,12 @@ impl Connection {
             len: data.len(),
             fin: false,
         });
-        self.mark_stream_schedulable(stream_id);
+        if !stream.queued {
+            stream.queued = true;
+            let priority = stream.priority;
+            self.pending_send_streams.insert(stream_id);
+            self.schedule_by_priority(stream_id, priority);
+        }
         Ok(Effects::default())
     }
 
@@ -1530,6 +1595,14 @@ impl Connection {
     }
 
     pub fn finish_stream(&mut self, stream_id: StreamId) -> Result<Effects> {
+        self.finish_stream_and_schedule(stream_id)
+            .map(|_| Effects::default())
+    }
+
+    /// Queues FIN and reports whether the runtime must schedule a new turn.
+    /// A queued write already owns a wake until it leaves the schedule.
+    #[doc(hidden)]
+    pub fn finish_stream_and_schedule(&mut self, stream_id: StreamId) -> Result<bool> {
         self.ensure_send_stream_capacity(stream_id)?;
         let _span = trace_span!(
             "quion.proto.connection",
@@ -1545,12 +1618,11 @@ impl Connection {
         let stream = self
             .send_streams
             .entry(stream_id)
-            .or_insert_with(|| SendStreamState::new(0));
+            .or_insert_with(|| self.spare_send.take());
         if stream.stopped_error.is_some() {
-            return Ok(Effects::default());
+            return Ok(false);
         }
         stream.buffer.finish();
-        self.pending_send_streams.insert(stream_id);
         debug!("marking send stream finished");
         self.qlog_events.push(QlogEvent::StreamStateUpdated {
             stream_id: stream_id.0.into_inner(),
@@ -1558,8 +1630,14 @@ impl Connection {
             error_code: None,
             final_size: stream.buffer.final_offset(),
         });
-        self.mark_stream_schedulable(stream_id);
-        Ok(Effects::default())
+        let schedule = !stream.queued;
+        if schedule {
+            stream.queued = true;
+            let priority = stream.priority;
+            self.pending_send_streams.insert(stream_id);
+            self.schedule_by_priority(stream_id, priority);
+        }
+        Ok(schedule)
     }
 
     pub fn reset_stream(&mut self, stream_id: StreamId, error_code: VarInt) -> Result<Effects> {
@@ -1580,7 +1658,7 @@ impl Connection {
             let stream = self
                 .send_streams
                 .entry(stream_id)
-                .or_insert_with(|| SendStreamState::new(0));
+                .or_insert_with(|| self.spare_send.take());
             if stream.stopped_error.is_some() {
                 return Ok(Effects::default());
             }
@@ -1645,7 +1723,7 @@ impl Connection {
             let stream = self
                 .send_streams
                 .entry(stream_id)
-                .or_insert_with(|| SendStreamState::new(0));
+                .or_insert_with(|| self.spare_send.take());
             if stream.stopped_error.is_some() {
                 return Ok(Effects::default());
             }
@@ -1726,7 +1804,7 @@ impl Connection {
         let stream = self
             .send_streams
             .entry(stream_id)
-            .or_insert_with(|| SendStreamState::new(max_stream_data));
+            .or_insert_with(|| self.spare_send.take());
         stream.flow.increase_limit(max_stream_data);
         if stream
             .blocked_at
@@ -1739,9 +1817,7 @@ impl Connection {
             stream_id: Some(stream_id.0.into_inner()),
             maximum: max_stream_data,
         });
-        if self.pending_send_streams.contains(&stream_id) {
-            self.mark_stream_schedulable(stream_id);
-        }
+        self.mark_stream_schedulable(stream_id);
         Ok(())
     }
 
@@ -1861,9 +1937,7 @@ impl Connection {
                     stream.blocked_at = None;
                 }
             }
-            if self.pending_send_streams.contains(&stream_id) {
-                self.mark_stream_schedulable(stream_id);
-            }
+            self.mark_stream_schedulable(stream_id);
         }
     }
 
@@ -1920,26 +1994,40 @@ impl Connection {
         }
         self.send_streams
             .entry(stream_id)
-            .or_insert_with(|| SendStreamState::new(0));
+            .or_insert_with(|| self.spare_send.take());
         Ok(())
     }
 
+    /// Attach one shared receive reassembly budget for this connection's lifetime.
+    /// Returns false if existing reservations cannot be covered or a different
+    /// budget is already attached. Reattaching the same budget is idempotent.
+    pub fn attach_reassembly_budget(
+        &mut self,
+        budget: std::sync::Arc<dyn crate::streams::ReassemblyBudget>,
+    ) -> bool {
+        self.recv_streams.attach_reassembly_budget(budget)
+    }
+
     /// Bounds metadata separately from buffered application bytes.
+    /// Applies independently to send entries, receive entries and receive
+    /// reassembly slots, including sparse delivery history.
     pub fn set_max_stream_metadata_entries(&mut self, limit: usize) {
         self.max_stream_metadata_entries = limit;
         self.recv_streams.set_max_metadata_entries(limit);
     }
 
     fn ensure_send_stream_capacity(&self, stream_id: StreamId) -> Result<()> {
-        if !self.is_send_stream_finished(stream_id)
+        // For the common case below the limit, avoid a second lookup
+        // before the caller accesses the stream entry.
+        if self.send_streams.len()
+            + self
+                .closed_send_streams
+                .iter()
+                .map(RangeSet::len)
+                .sum::<usize>()
+            >= self.max_stream_metadata_entries
             && !self.send_streams.contains_key(&stream_id)
-            && self.send_streams.len()
-                + self
-                    .closed_send_streams
-                    .iter()
-                    .map(RangeSet::len)
-                    .sum::<usize>()
-                >= self.max_stream_metadata_entries
+            && !self.is_send_stream_finished(stream_id)
         {
             return Err(crate::CodecError::BufferLimitExceeded);
         }
@@ -2217,6 +2305,11 @@ impl Connection {
         }
     }
 
+    /// Returns true when the receive state has already been retired.
+    pub fn is_recv_stream_closed(&self, stream_id: StreamId) -> bool {
+        self.recv_streams.is_recv_stream_closed(stream_id)
+    }
+
     pub fn is_recv_stream_finished(&self, stream_id: StreamId) -> bool {
         self.recv_streams.is_recv_stream_closed(stream_id)
             || self
@@ -2278,17 +2371,18 @@ impl Connection {
         ack_eliciting: bool,
         now: Instant,
     ) -> Effects {
-        self.record_sent_packet_inner(SentPacket {
+        self.track_sent_packet(SentPacket {
             level,
             packet_number,
             bytes,
             ack_eliciting,
             ecn: (ack_eliciting && self.ecn_enabled).then_some(EcnCodepoint::Ect0),
             sent_at: now,
-        })
+        });
+        self.timer_effects(now)
     }
 
-    fn record_sent_packet_inner(&mut self, packet: SentPacket) -> Effects {
+    fn track_sent_packet(&mut self, packet: SentPacket) {
         let SentPacket {
             level,
             packet_number,
@@ -2312,7 +2406,6 @@ impl Connection {
             self.congestion.on_packet_sent_at(bytes, now);
         }
         self.sync_congestion_stats();
-        self.timer_effects(now)
     }
 
     pub fn record_sent_crypto_packet(
@@ -2326,14 +2419,15 @@ impl Connection {
         self.sent_crypto.insert((level, packet_number), frames);
         // Endpoint crypto flights are sent without ECN marking. Recording an
         // invented ECT(0) mark disables ECN as soon as their plain ACK arrives.
-        self.record_sent_packet_inner(SentPacket {
+        self.track_sent_packet(SentPacket {
             level,
             packet_number,
             bytes,
             ack_eliciting: true,
             ecn: None,
             sent_at: now,
-        })
+        });
+        self.timer_effects(now)
     }
 
     pub fn handle_ack_frame(
@@ -2345,7 +2439,9 @@ impl Connection {
         let Some(outcome) = self.recovery.try_on_ack_frame(level, frame, now) else {
             return Effects::default();
         };
-        self.handle_ack_outcome(level, outcome, now)
+        let mut effects = Effects::default();
+        self.handle_ack_outcome(level, outcome, now, &mut effects);
+        effects
     }
 
     fn handle_ack_outcome(
@@ -2353,14 +2449,14 @@ impl Connection {
         level: EncryptionLevel,
         outcome: crate::recovery::loss::AckOutcome,
         now: Instant,
-    ) -> Effects {
+        effects: &mut Effects,
+    ) {
         let _span = trace_span!(
             "quion.proto.connection",
             action = "handle_ack_frame",
             level = encryption_level_name(level)
         )
         .entered();
-        let mut effects = Effects::default();
         let updated_rtt = !outcome.newly_acked_packets.is_empty();
         if let Some(largest) = outcome
             .newly_acked_packets
@@ -2386,10 +2482,6 @@ impl Connection {
         {
             self.congestion
                 .on_ack_rtt_sample(sample, outcome.largest_acked, outcome.largest_sent);
-        }
-        if outcome.acked_bytes > 0 {
-            self.congestion
-                .on_packets_acked_at(outcome.acked_bytes, now);
         }
         let previous_mtu = self.mtud.current_mtu();
         for packet in &outcome.newly_acked_packets {
@@ -2440,8 +2532,13 @@ impl Connection {
                 }
             }
         }
-        if outcome.ecn.ce_delta > 0 {
-            self.congestion.on_packets_lost(0);
+        if outcome.ecn.ce_delta > 0
+            && let Some(packet) = outcome
+                .newly_acked_packets
+                .iter()
+                .find(|packet| packet.packet_number == outcome.largest_acked)
+        {
+            self.congestion.on_congestion_event(packet.sent_at, now);
         }
         if outcome.ecn.validation_failed && self.ecn_enabled {
             self.ecn_enabled = false;
@@ -2454,11 +2551,31 @@ impl Connection {
                 packet_count: outcome.newly_acked_packets.len(),
             });
         }
-        effects.extend(self.handle_detected_losses(
+        self.handle_detected_losses(
             outcome.lost_packets,
             outcome.persistent_congestion,
             now,
-        ));
+            effects,
+        );
+        // Process congestion signals first. All acknowledged bytes leave
+        // flight, but only packets sent after recovery began can grow cwnd.
+        if outcome.acked_bytes > 0 {
+            let mut eligible = outcome.acked_bytes;
+            if let Some(start) = self.congestion.recovery_start() {
+                let prior: u64 = outcome
+                    .newly_acked_packets
+                    .iter()
+                    .filter(|packet| packet.ack_eliciting && packet.sent_at <= start)
+                    .map(|packet| packet.bytes)
+                    .sum();
+                self.congestion.discard_bytes_in_flight(prior);
+                eligible -= prior;
+            }
+            if eligible != 0 {
+                self.congestion.on_packets_acked_at(eligible, now);
+            }
+        }
+        self.sync_congestion_stats();
         if updated_rtt {
             self.qlog_events.push(QlogEvent::RecoveryMetricsUpdated {
                 latest_rtt_us: duration_micros(self.recovery.latest_rtt().unwrap_or_default()),
@@ -2467,35 +2584,39 @@ impl Connection {
                 rtt_variance_us: duration_micros(self.recovery.rttvar()),
             });
         }
-        effects.extend(self.timer_effects(now));
-        effects
+        self.append_timer_effects(now, effects);
     }
 
     fn handle_detected_losses(
         &mut self,
-        lost_packets: Vec<LossEvent>,
+        mut lost_packets: Vec<LossEvent>,
         persistent_congestion: bool,
         now: Instant,
-    ) -> Effects {
-        let mut effects = Effects::default();
-        let probe_packet = self.mtud.in_flight_probe();
-        let (probe_losses, lost_packets): (Vec<_>, Vec<_>) = lost_packets
-            .into_iter()
-            .partition(|packet| Some(packet.packet_number) == probe_packet);
-        for probe in probe_losses {
-            self.mtud.on_probe_lost(probe.packet_number);
-            // A lost MTU probe leaves flight without signaling congestion.
-            self.congestion.discard_bytes_in_flight(probe.bytes);
-            self.stats.mtu_probes_lost = self.stats.mtu_probes_lost.saturating_add(1);
-            self.stats.packets_lost = self.stats.packets_lost.saturating_add(1);
-            self.qlog_events.push(QlogEvent::PacketLost {
-                level: encryption_level_name(probe.level),
-                packet_number: probe.packet_number,
+        effects: &mut Effects,
+    ) {
+        // Keep the detector's allocation and packet order. Probe losses
+        // have separate accounting and never enter the congestion signal.
+        if let Some(probe_packet) = self.mtud.in_flight_probe() {
+            lost_packets.retain(|probe| {
+                if probe.packet_number != probe_packet {
+                    return true;
+                }
+                self.mtud.on_probe_lost(probe.packet_number);
+                // A lost MTU probe leaves flight without signaling congestion.
+                self.congestion.discard_bytes_in_flight(probe.bytes);
+                self.stats.mtu_probes_lost = self.stats.mtu_probes_lost.saturating_add(1);
+                self.stats.packets_lost = self.stats.packets_lost.saturating_add(1);
+                self.qlog_events.push(QlogEvent::PacketLost {
+                    level: encryption_level_name(probe.level),
+                    packet_number: probe.packet_number,
+                });
+                false
             });
         }
-        let lost_bytes = lost_packets.iter().map(|packet| packet.bytes).sum();
-        if lost_bytes > 0 {
-            self.congestion.on_packets_lost(lost_bytes);
+        if let Some(latest) = lost_packets.iter().map(|packet| packet.sent_at).max() {
+            let lost_bytes = lost_packets.iter().map(|packet| packet.bytes).sum();
+            self.congestion.discard_bytes_in_flight(lost_bytes);
+            self.congestion.on_congestion_event(latest, now);
         }
         if persistent_congestion && !lost_packets.is_empty() {
             self.congestion.on_persistent_congestion();
@@ -2546,8 +2667,6 @@ impl Connection {
                 packet_number: lost.packet_number,
             });
         }
-        self.sync_congestion_stats();
-        effects
     }
 
     fn update_scheduler_mtu(&mut self) {
@@ -2679,12 +2798,7 @@ impl Connection {
                     effects.extend(next);
                 }
                 other => {
-                    effects.extend(self.handle_frame_with_datagram_size(
-                        packet.level,
-                        other,
-                        now,
-                        None,
-                    )?);
+                    self.apply_frame(packet.level, other, now, None, &mut effects)?;
                 }
             }
         }
@@ -2738,25 +2852,29 @@ impl Connection {
                 Frame::RetireConnectionId(sequence) => Some(*sequence),
                 _ => None,
             };
-            let mut frame_effects =
-                self.handle_frame_with_datagram_size(packet.level, frame, now, None)?;
             if let (Some(sequence), Some(destination_cid)) =
                 (retire_sequence, packet_destination_cid.as_ref())
             {
-                frame_effects.connection_events.retain(|event| {
+                // Replace only this frame's event. Earlier frames in the
+                // same packet may have retired other connection IDs.
+                let mut retired = Effects::default();
+                self.apply_frame(packet.level, frame, now, None, &mut retired)?;
+                retired.connection_events.retain(|event| {
                     !matches!(
                         event,
                         ConnectionEvent::FrameReceived(Frame::RetireConnectionId(_))
                     )
                 });
-                frame_effects
+                retired
                     .connection_events
                     .push(ConnectionEvent::RetireConnectionIdReceived {
                         sequence,
                         packet_destination_cid: destination_cid.clone(),
                     });
+                effects.extend(retired);
+            } else {
+                self.apply_frame(packet.level, frame, now, None, &mut effects)?;
             }
-            effects.extend(frame_effects);
         }
         if let Some(ack) = self.take_or_schedule_ack(
             packet.level,
@@ -2955,11 +3073,13 @@ impl Connection {
                     lost_packets,
                     persistent_congestion,
                 } => {
-                    effects.extend(self.handle_detected_losses(
+                    self.handle_detected_losses(
                         lost_packets,
                         persistent_congestion,
                         now,
-                    ));
+                        &mut effects,
+                    );
+                    self.sync_congestion_stats();
                 }
                 TimeoutOutcome::Probe(probe) => {
                     debug!(
@@ -3010,7 +3130,7 @@ impl Connection {
                 }
             }
         }
-        effects.extend(self.timer_effects(now));
+        self.append_timer_effects(now, &mut effects);
         Ok(effects)
     }
 
@@ -3028,6 +3148,7 @@ impl Connection {
         }
     }
 
+    #[inline]
     pub fn memory_stats(&self) -> crate::stats::ConnectionMemoryStats {
         crate::stats::ConnectionMemoryStats {
             send_stream_bytes: self.send_buffered_stream_data,
@@ -3240,7 +3361,9 @@ impl Connection {
                     && stream.buffer.final_offset() == Some(stream.buffer.next_offset())
                     && !chunk.fin)
             {
-                self.mark_stream_schedulable(stream_id);
+                stream.queued = true;
+                let priority = stream.priority;
+                self.schedule_by_priority(stream_id, priority);
             }
             trace!(
                 stream_id = stream_id.0.into_inner(),
@@ -3277,6 +3400,11 @@ impl Connection {
     }
 
     fn poll_frame_for_transmit(&mut self, now: Instant) -> Option<(Frame, bool, Option<Instant>)> {
+        // Polling an empty queue must not advance the pacing clock. A
+        // blocked stream may still need a fresh credit check.
+        if !self.has_pending_transmit() && self.pending_send_streams.is_empty() {
+            return None;
+        }
         let send_at = self.congestion.send_at(now);
         self.poll_ack_frame()
             .map(|frame| (frame, false, send_at))
@@ -3315,7 +3443,16 @@ impl Connection {
         self.stats.packets_sent += 1;
         let packet_number = self.next_one_rtt_packet_number;
         self.next_one_rtt_packet_number = self.next_one_rtt_packet_number.saturating_add(1);
-        let _ = self.record_sent_packet(level, packet_number, bytes, ack_eliciting, now);
+        // The driver queries deadlines after the batch, so avoid constructing
+        // and discarding a full set of timer effects for every packet.
+        self.track_sent_packet(SentPacket {
+            level,
+            packet_number,
+            bytes,
+            ack_eliciting,
+            ecn: (ack_eliciting && self.ecn_enabled).then_some(EcnCodepoint::Ect0),
+            sent_at: now,
+        });
         if level == EncryptionLevel::OneRtt && ack_eliciting {
             self.one_rtt_probe_packets_pending =
                 self.one_rtt_probe_packets_pending.saturating_sub(1);
@@ -3349,9 +3486,15 @@ impl Connection {
             self.recovery
                 .set_max_ack_delay(self.peer_max_ack_delay.max(requested));
         }
-        if matches!(frame, Frame::Stream { .. }) {
+        if let Frame::Stream { stream_id, .. } = &frame {
+            if let Some(stream) = self.send_streams.get_mut(&StreamId(*stream_id)) {
+                stream.outstanding_packets += 1;
+            }
             let frame_bytes = frame_payload_len(&frame);
             let replaced = self.sent_stream.insert((level, packet_number), frame);
+            if let Some(old) = &replaced {
+                Self::release_stream_packet(&mut self.send_streams, old);
+            }
             self.sent_stream_bytes = self
                 .sent_stream_bytes
                 .saturating_add(frame_bytes)
@@ -3436,6 +3579,10 @@ impl Connection {
                 } if *queued == stream_id.0
             )
         });
+        self.record_closed_send_stream(stream_id);
+    }
+
+    fn record_closed_send_stream(&mut self, stream_id: StreamId) {
         let stream_type = (stream_id.0.into_inner() & 0x03) as usize;
         let ordinal = stream_id.ordinal();
         self.closed_send_streams[stream_type].insert(ordinal, ordinal.saturating_add(1));
@@ -3511,8 +3658,20 @@ impl Connection {
         true
     }
 
+    fn release_stream_packet(
+        streams: &mut BTreeMap<StreamId, Box<SendStreamState>>,
+        frame: &Frame,
+    ) {
+        if let Frame::Stream { stream_id, .. } = frame
+            && let Some(stream) = streams.get_mut(&StreamId(*stream_id))
+        {
+            stream.outstanding_packets -= 1;
+        }
+    }
+
     fn remove_sent_stream(&mut self, key: (EncryptionLevel, u64)) -> Option<Frame> {
         let frame = self.sent_stream.remove(&key)?;
+        Self::release_stream_packet(&mut self.send_streams, &frame);
         self.sent_stream_bytes = self
             .sent_stream_bytes
             .saturating_sub(frame_payload_len(&frame));
@@ -3530,8 +3689,12 @@ impl Connection {
             Ok(data) => data.into(),
             Err(_) => return,
         };
-        data.clear();
-        self.recycled_stream_payloads.push(data);
+        // A split frame can be the final owner of a much larger chunk.
+        // Only retain packet-sized allocations for cross-chunk copies.
+        if data.capacity() <= usize::from(self.mtud.current_mtu()) {
+            data.clear();
+            self.recycled_stream_payloads.push(data);
+        }
     }
 
     fn on_stream_frame_acked(&mut self, frame: &Frame) -> Option<StreamId> {
@@ -3546,18 +3709,37 @@ impl Connection {
     }
 
     fn try_close_send_stream(&mut self, stream_id: StreamId) -> bool {
-        let terminal = self.send_streams.get(&stream_id).is_some_and(|stream| {
-            (if stream.reliable_reset.is_some() {
-                stream.reliable_reset_acked
-            } else {
-                stream.fin_acked
-            }) && stream.buffer.is_empty()
-                && stream.buffer.final_offset().is_some()
-                && !stream.queued
-        });
-        if !terminal || self.pending_send_streams.contains(&stream_id) {
+        let Some(stream) = self.send_streams.get(&stream_id) else {
+            return false;
+        };
+        let terminal = if stream.reliable_reset.is_some() {
+            stream.reliable_reset_acked
+        } else {
+            stream.fin_acked
+        };
+        if !terminal
+            || !stream.buffer.is_empty()
+            || stream.buffer.final_offset().is_none()
+            || stream.queued
+            || self.pending_send_streams.contains(&stream_id)
+        {
             return false;
         }
+        // Normal completion does not need to scan unrelated in-flight packets.
+        // RESET_STREAM_AT may discard an outstanding suffix, so retain its
+        // offset-aware checks and cleanup below.
+        let Some((_, _, reliable_size)) = stream.reliable_reset else {
+            if stream.outstanding_packets != 0 || self.send_retransmit_streams.iter().any(|frame| {
+                matches!(frame, Frame::Stream { stream_id: queued, .. } if *queued == stream_id.0)
+            }) {
+                return false;
+            }
+            if let Some(stream) = self.send_streams.remove(&stream_id) {
+                self.spare_send.recycle(stream);
+            }
+            self.record_closed_send_stream(stream_id);
+            return true;
+        };
         let has_outstanding = self
             .sent_stream
             .values()
@@ -3568,9 +3750,7 @@ impl Connection {
                     Frame::Stream {
                         stream_id: queued, offset,
                         ..
-                    } if *queued == stream_id.0 && self.send_streams.get(&stream_id)
-                        .and_then(|stream| stream.reliable_reset)
-                        .is_none_or(|(_, _, size)| offset.into_inner() < size)
+                    } if *queued == stream_id.0 && offset.into_inner() < reliable_size
                 )
             });
         if has_outstanding {
@@ -3872,17 +4052,24 @@ impl Connection {
         {
             stream.queued = true;
             let priority = stream.priority;
-            let insertion_index = self
-                .stream_schedule
-                .iter()
-                .position(|queued| {
-                    self.send_streams
-                        .get(queued)
-                        .is_some_and(|stream| stream.priority > priority)
-                })
-                .unwrap_or(self.stream_schedule.len());
-            self.stream_schedule.insert(insertion_index, stream_id);
+            self.schedule_by_priority(stream_id, priority);
         }
+    }
+
+    fn schedule_by_priority(&mut self, stream_id: StreamId, priority: u16) {
+        // Most streams share the same priority. Append those in constant
+        // queue time, preserving FIFO order among equal priorities.
+        let precedes = |queued: &StreamId| {
+            self.send_streams
+                .get(queued)
+                .is_some_and(|other| other.priority <= priority)
+        };
+        if self.stream_schedule.back().is_none_or(precedes) {
+            self.stream_schedule.push_back(stream_id);
+            return;
+        }
+        let insertion_index = self.stream_schedule.partition_point(precedes);
+        self.stream_schedule.insert(insertion_index, stream_id);
     }
 
     fn stop_send_stream(&mut self, stream_id: StreamId, error_code: VarInt) -> Result<bool> {
@@ -3893,7 +4080,7 @@ impl Connection {
             let stream = self
                 .send_streams
                 .entry(stream_id)
-                .or_insert_with(|| SendStreamState::new(0));
+                .or_insert_with(|| self.spare_send.take());
             if stream.stopped_error.is_some() {
                 return Ok(false);
             }
@@ -3996,6 +4183,11 @@ impl Connection {
 
     fn timer_effects(&self, now: Instant) -> Effects {
         let mut effects = Effects::default();
+        self.append_timer_effects(now, &mut effects);
+        effects
+    }
+
+    fn append_timer_effects(&self, now: Instant, effects: &mut Effects) {
         if let Some(at) = self.recovery.timeout() {
             effects.wakeups.push(Deadline {
                 timer: self.recovery.timer(),
@@ -4020,7 +4212,6 @@ impl Connection {
                 at,
             });
         }
-        effects
     }
 
     fn on_path_validation_timeout(&mut self, now: Instant) -> Option<ConnectionEvent> {
@@ -4489,6 +4680,28 @@ mod tests {
     }
 
     #[test]
+    fn repeated_writes_and_fin_keep_one_schedule_entry_and_payload_charge() {
+        let mut conn = Connection::new();
+        let id = StreamId(crate::VarInt::ZERO);
+        conn.configure_stream_scheduler(StreamSchedulerConfig { max_frame_data: 2 });
+        conn.increase_connection_send_limit(4);
+        conn.increase_stream_send_limit(id, 4).unwrap();
+        conn.queue_stream_data(id, b"ab").unwrap();
+        conn.queue_stream_data(id, b"cd").unwrap();
+        let charged = conn.memory_stats().payload_bytes();
+        conn.finish_stream(id).unwrap();
+        assert_eq!(conn.memory_stats().payload_bytes(), charged);
+        for fin in [false, true] {
+            assert_eq!(conn.stream_schedule.len(), 1);
+            assert!(conn.pending_send_streams.contains(&id));
+            let frame = conn.poll_stream_frame().unwrap();
+            assert!(matches!(frame, Frame::Stream { fin: actual, .. } if actual == fin));
+        }
+        assert!(conn.stream_schedule.is_empty());
+        assert!(conn.pending_send_streams.is_empty());
+    }
+
+    #[test]
     fn schedules_stream_frames_with_flow_control() {
         let mut conn = Connection::new();
         let stream_id = StreamId(crate::VarInt::from_u32(0));
@@ -4655,6 +4868,70 @@ mod tests {
 
         assert!(conn.recycled_stream_payloads.is_empty());
         assert_eq!(conn.memory_stats().recycled_stream_capacity_bytes, 0);
+    }
+
+    #[test]
+    fn acknowledged_streams_reuse_only_clean_send_state() {
+        let mut conn = Connection::new();
+        let now = Instant::now();
+        conn.increase_connection_send_limit(128);
+        for ordinal in 0..32 {
+            let id = StreamId(VarInt::from_u32(ordinal * 4));
+            conn.increase_stream_send_limit(id, 4).unwrap();
+            conn.queue_stream_data(id, b"done").unwrap();
+            conn.finish_stream(id).unwrap();
+            conn.poll_transmit(now).unwrap();
+        }
+        conn.handle_ack_frame(
+            EncryptionLevel::OneRtt,
+            &Frame::Ack {
+                largest: VarInt::from_u32(31),
+                delay: VarInt::ZERO,
+                first_range: VarInt::from_u32(31),
+                ranges: Default::default(),
+                ecn: None,
+            },
+            now + Duration::from_millis(1),
+        );
+        assert!(conn.send_streams.is_empty());
+        let id = StreamId(VarInt::from_u32(128));
+        conn.register_local_stream(id).unwrap();
+        assert_eq!(*conn.send_streams[&id], SendStreamState::default());
+    }
+
+    #[test]
+    fn fin_ack_waits_for_earlier_packets_on_the_same_stream_only() {
+        let mut conn = Connection::new();
+        let now = Instant::now();
+        let first = StreamId(VarInt::ZERO);
+        let other = StreamId(VarInt::from_u32(4));
+        conn.increase_connection_send_limit(64);
+        for id in [first, other] {
+            conn.increase_stream_send_limit(id, 32).unwrap();
+            conn.queue_stream_data(id, b"data").unwrap();
+            conn.poll_transmit(now).unwrap();
+        }
+        conn.finish_stream(first).unwrap();
+        conn.poll_transmit(now).unwrap();
+        assert_eq!(conn.send_streams[&first].outstanding_packets, 2);
+        for number in [2, 0] {
+            let ack = Frame::Ack {
+                largest: VarInt::from_u32(number),
+                delay: VarInt::ZERO,
+                first_range: VarInt::ZERO,
+                ranges: Default::default(),
+                ecn: None,
+            };
+            conn.handle_ack_frame(
+                EncryptionLevel::OneRtt,
+                &ack,
+                now + Duration::from_millis(1),
+            );
+            assert_eq!(conn.is_send_stream_finished(first), number == 0);
+            assert_eq!(conn.send_streams[&other].outstanding_packets, 1);
+        }
+        conn.discard_packet_space(EncryptionLevel::OneRtt);
+        assert_eq!(conn.send_streams[&other].outstanding_packets, 0);
     }
 
     #[test]
@@ -7058,6 +7335,111 @@ mod tests {
     }
 
     #[test]
+    fn recovery_window_covers_split_loss_reports_and_late_acks() {
+        use crate::congestion::CongestionAlgorithm::{Cubic, NewReno};
+        let level = EncryptionLevel::OneRtt;
+        let start = Instant::now();
+        let now = start + Duration::from_millis(10);
+        let ack = |largest| Frame::Ack {
+            largest: VarInt::from_u32(largest),
+            delay: VarInt::ZERO,
+            first_range: VarInt::ZERO,
+            ranges: Default::default(),
+            ecn: None,
+        };
+        for algorithm in [Cubic, NewReno] {
+            let mut conn = Connection::new();
+            conn.set_congestion_algorithm(algorithm);
+            for number in 0..6 {
+                conn.record_sent_packet(level, number, 1200, true, start);
+            }
+            let initial = conn.stats().congestion_window;
+            conn.handle_ack_frame(level, &ack(3), now);
+            let reduced = conn.stats().congestion_window;
+            assert!(reduced < initial);
+            assert_eq!(conn.stats().bytes_in_flight, 4800);
+            conn.handle_ack_frame(level, &ack(4), now);
+            assert_eq!(conn.stats().congestion_window, reduced);
+            assert_eq!(conn.stats().packets_lost, 2);
+            assert_eq!(conn.stats().bytes_in_flight, 2400);
+            conn.handle_ack_frame(level, &ack(2), now);
+            conn.handle_ack_frame(level, &ack(5), now);
+            assert_eq!(conn.stats().congestion_window, reduced);
+            assert_eq!(conn.stats().bytes_in_flight, 0);
+
+            let later = now + Duration::from_millis(1);
+            conn.record_sent_packet(level, 6, 1200, true, later);
+            conn.handle_ack_frame(level, &ack(6), later + Duration::from_millis(10));
+            assert!(conn.stats().congestion_window > reduced);
+            for number in 7..11 {
+                conn.record_sent_packet(
+                    level,
+                    number,
+                    1200,
+                    true,
+                    later + Duration::from_millis(12),
+                );
+            }
+            conn.handle_ack_frame(level, &ack(10), later + Duration::from_millis(22));
+            assert!(conn.stats().congestion_window < reduced);
+        }
+    }
+
+    #[test]
+    fn recovery_window_filters_mixed_ack_credit_and_resets_with_the_path() {
+        let mut conn = Connection::new();
+        let start = Instant::now();
+        let level = EncryptionLevel::OneRtt;
+        let boundary = start + Duration::from_millis(10);
+        conn.record_sent_packet(level, 0, 1200, true, start);
+        conn.congestion.on_congestion_event(start, boundary);
+        conn.record_sent_packet(level, 1, 1200, true, boundary);
+        conn.record_sent_packet(level, 2, 100, false, boundary);
+        conn.record_sent_packet(level, 3, 1200, true, boundary + Duration::from_millis(1));
+        let mut expected = conn.congestion.clone();
+        let now = boundary + Duration::from_millis(11);
+        expected.discard_bytes_in_flight(2400);
+        expected.on_packets_acked_at(1200, now);
+        let ack = Frame::Ack {
+            largest: VarInt::from_u32(3),
+            delay: VarInt::ZERO,
+            first_range: VarInt::from_u32(3),
+            ranges: Default::default(),
+            ecn: None,
+        };
+        conn.handle_ack_frame(level, &ack, now);
+        assert_eq!(conn.stats().bytes_in_flight, 0);
+        assert_eq!(
+            conn.stats().congestion_window,
+            expected.stats().congestion_window
+        );
+        conn.reset_path_recovery();
+        assert_eq!(conn.congestion.recovery_start(), None);
+    }
+
+    #[test]
+    fn recovery_window_unifies_ecn_and_loss_without_losing_flight_accounting() {
+        let mut conn = Connection::new();
+        let start = Instant::now();
+        let level = EncryptionLevel::OneRtt;
+        for number in 0..4 {
+            conn.record_sent_packet(level, number, 1200, true, start);
+        }
+        let window = conn.stats().congestion_window;
+        let ack = Frame::Ack {
+            largest: VarInt::from_u32(3),
+            delay: VarInt::ZERO,
+            first_range: VarInt::ZERO,
+            ranges: Default::default(),
+            ecn: Some((VarInt::ZERO, VarInt::ZERO, VarInt::from_u32(1))),
+        };
+        conn.handle_ack_frame(level, &ack, start + Duration::from_millis(10));
+        assert_eq!(conn.stats().packets_lost, 1);
+        assert_eq!(conn.stats().congestion_window, window / 2);
+        assert_eq!(conn.stats().bytes_in_flight, 2400);
+    }
+
+    #[test]
     fn ack_ecn_ce_mark_reacts_as_congestion_signal() {
         let mut conn = Connection::new();
         let now = web_time::Instant::now();
@@ -7461,21 +7843,32 @@ mod tests {
             packet_number: 7,
             consumed: 0,
             ecn: None,
-            frames: vec![Frame::RetireConnectionId(crate::VarInt::from_u32(3))].into(),
+            frames: vec![
+                Frame::RetireConnectionId(crate::VarInt::from_u32(2)),
+                Frame::RetireConnectionId(crate::VarInt::from_u32(3)),
+            ]
+            .into(),
         };
 
         let effects = conn
             .handle_opened_frame_packet(packet, web_time::Instant::now())
             .unwrap();
 
-        assert!(effects.connection_events.iter().any(|event| matches!(
-            event,
-            ConnectionEvent::RetireConnectionIdReceived {
-                sequence,
-                packet_destination_cid,
-            } if *sequence == crate::VarInt::from_u32(3)
-                && packet_destination_cid == &destination_cid
-        )));
+        let retirements = effects
+            .connection_events
+            .iter()
+            .filter_map(|event| match event {
+                ConnectionEvent::RetireConnectionIdReceived {
+                    sequence,
+                    packet_destination_cid,
+                } => {
+                    assert_eq!(packet_destination_cid, &destination_cid);
+                    Some(sequence.into_inner())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(retirements, [2, 3]);
         assert!(!effects.connection_events.iter().any(|event| matches!(
             event,
             ConnectionEvent::FrameReceived(Frame::RetireConnectionId(_))
@@ -7925,6 +8318,86 @@ mod tests {
 
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     #[test]
+    fn protected_batch_leaves_future_data_unsealed_after_ready_burst() {
+        use crate::crypto::{packet::FramePacketBuilder, rustls::tests::one_rtt_test_keys};
+        let (keys, _) = one_rtt_test_keys();
+        let now = Instant::now();
+        let mut conn = Connection::new();
+        conn.congestion.on_packets_acked_at(24_000, now);
+        let mut builder = FramePacketBuilder::new(ConnectionId::from_slice(b"peer").unwrap());
+        for _ in 0..20 {
+            conn.send_datagram(vec![0; 1_100]).unwrap();
+        }
+        let ready = conn
+            .poll_protected_one_rtt_transmit_batch(&mut builder, &keys, now, 32)
+            .unwrap();
+        assert!(!ready.is_empty() && ready.len() < 20);
+        assert!(ready.iter().all(|tx| tx.send_at.is_none()));
+        assert_eq!(builder.next_one_rtt_packet_number(), ready.len() as u64);
+        assert_eq!(conn.queued_send_datagrams(), 20 - ready.len());
+        let paced = conn
+            .poll_protected_one_rtt_transmit_batch(&mut builder, &keys, now, 32)
+            .unwrap();
+        assert_eq!(paced.len(), 1);
+        assert!(paced[0].send_at.is_some_and(|at| at > now));
+        let rest = conn
+            .poll_protected_one_rtt_transmit_batch(
+                &mut builder,
+                &keys,
+                now + Duration::from_secs(1),
+                32,
+            )
+            .unwrap();
+        assert_eq!(rest.len() + ready.len() + 1, 20);
+        assert_eq!(builder.next_one_rtt_packet_number(), 20);
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[test]
+    fn protected_batch_sends_ack_first_and_honors_data_credit() {
+        use crate::{
+            cid::ConnectionId,
+            crypto::{packet::FramePacketBuilder, rustls::tests::one_rtt_test_keys},
+        };
+        let now = Instant::now();
+        for (blocked, control) in [(false, false), (true, false), (false, true)] {
+            let (keys, _) = one_rtt_test_keys();
+            let mut conn = Connection::new();
+            let mut builder = FramePacketBuilder::new(ConnectionId::from_slice(b"target").unwrap());
+            if blocked {
+                conn.congestion
+                    .on_packet_sent(conn.congestion.available_window());
+            }
+            conn.queue_ack(GeneratedAck {
+                level: EncryptionLevel::OneRtt,
+                frame: Frame::Ack {
+                    largest: VarInt::ZERO,
+                    delay: VarInt::ZERO,
+                    first_range: VarInt::ZERO,
+                    ranges: Default::default(),
+                    ecn: None,
+                },
+            });
+            if control {
+                conn.queue_control_frame(Frame::Ping).unwrap();
+            }
+            conn.send_datagram(vec![1; 20]).unwrap();
+            let batch = conn
+                .poll_protected_one_rtt_transmit_batch(&mut builder, &keys, now, 2)
+                .unwrap();
+            assert!(batch[0].contains_ack);
+            assert_eq!(batch[0].send_at, None);
+            assert_eq!(batch.len(), if blocked || control { 1 } else { 2 });
+            assert_eq!(
+                conn.queued_send_datagrams(),
+                usize::from(blocked || control)
+            );
+            assert_eq!(conn.send_control.len(), usize::from(control));
+        }
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[test]
     fn protected_one_rtt_transmit_batch_amortizes_full_sized_stream_packets() {
         use crate::{
             cid::ConnectionId,
@@ -7935,6 +8408,7 @@ mod tests {
         let mut builder =
             FramePacketBuilder::new(ConnectionId::from_slice(b"server-dcid").unwrap());
         let mut conn = Connection::new();
+        conn.configure_mtu_discovery(1_200 + STREAM_PACKET_OVERHEAD_BUDGET as u16, None);
         let stream_id = StreamId(crate::VarInt::ZERO);
         conn.increase_connection_send_limit(4_800);
         conn.increase_stream_send_limit(stream_id, 4_800).unwrap();
@@ -7957,6 +8431,114 @@ mod tests {
                 .all(|transmit| transmit.contents.len() >= 1_200)
         );
         assert_eq!(builder.next_one_rtt_packet_number(), 4);
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[test]
+    fn empty_transmit_poll_does_not_allocate_the_work_limit() {
+        use crate::{
+            cid::ConnectionId,
+            crypto::{packet::FramePacketBuilder, rustls::tests::one_rtt_test_keys},
+        };
+        let (keys, _) = one_rtt_test_keys();
+        let mut builder =
+            FramePacketBuilder::new(ConnectionId::from_slice(b"server-dcid").unwrap());
+        let packets = Connection::new()
+            .poll_protected_one_rtt_transmit_batch(
+                &mut builder,
+                &keys,
+                web_time::Instant::now(),
+                usize::MAX,
+            )
+            .unwrap();
+        assert!(packets.is_empty());
+        assert_eq!(packets.capacity(), 0);
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[test]
+    fn delayed_ack_shares_a_short_stream_packet_only_when_it_fits() {
+        use crate::crypto::{
+            packet::{FramePacketBuilder, FramePacketOpener},
+            rustls::tests::one_rtt_test_keys,
+        };
+        let (client, mut server) = one_rtt_test_keys();
+        let mut builder = FramePacketBuilder::new(ConnectionId::from_slice(b"dcid").unwrap());
+        let now = Instant::now();
+        let mut conn = Connection::new();
+        conn.confirm_handshake();
+        let id = StreamId(VarInt::ZERO);
+        conn.increase_connection_send_limit(8192);
+        conn.increase_stream_send_limit(id, 8192).unwrap();
+        for (pn, size, fits) in [(0, 32, true), (1, conn.scheduler.max_frame_data, false)] {
+            assert!(
+                conn.ack
+                    .record_received_packet(EncryptionLevel::OneRtt, pn, true)
+            );
+            assert!(
+                conn.take_or_schedule_ack(
+                    EncryptionLevel::OneRtt,
+                    pn,
+                    pn.checked_sub(1),
+                    true,
+                    false,
+                    now
+                )
+                .is_none()
+            );
+            conn.queue_stream_data(id, &vec![1; size]).unwrap();
+            let mut tx = conn
+                .poll_protected_one_rtt_transmit(&mut builder, &client, now)
+                .unwrap()
+                .unwrap();
+            assert_eq!(tx.contains_ack, fits);
+            assert!(tx.contents.len() <= usize::from(conn.mtud.current_mtu()));
+            let opened = FramePacketOpener::open_one_rtt(
+                &mut server,
+                &mut tx.contents,
+                builder.dst_cid_len(),
+                pn.checked_sub(1),
+            )
+            .unwrap();
+            assert!(
+                matches!(opened.frames.last(), Some(Frame::Stream { data, .. }) if data.len() == size)
+            );
+            assert_eq!(
+                matches!(opened.frames.first(), Some(Frame::Ack { largest, .. }) if largest.into_inner() == pn),
+                fits
+            );
+            assert_eq!(conn.one_rtt_ack_deadline.is_some(), !fits);
+        }
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[test]
+    fn small_independent_streams_share_one_bounded_transmit_batch() {
+        use crate::{
+            cid::ConnectionId,
+            crypto::{packet::FramePacketBuilder, rustls::tests::one_rtt_test_keys},
+        };
+        let (keys, _) = one_rtt_test_keys();
+        let mut builder =
+            FramePacketBuilder::new(ConnectionId::from_slice(b"server-dcid").unwrap());
+        let mut conn = Connection::new();
+        conn.increase_connection_send_limit(4_800);
+        for id in [0, 4, 8] {
+            let id = StreamId(crate::VarInt::from_u32(id));
+            conn.increase_stream_send_limit(id, 1_200).unwrap();
+            conn.queue_stream_data(id, b"payload").unwrap();
+            conn.finish_stream(id).unwrap();
+        }
+        let packets = conn
+            .poll_protected_one_rtt_transmit_batch(&mut builder, &keys, web_time::Instant::now(), 2)
+            .unwrap();
+        assert_eq!(packets.len(), 2);
+        assert!(conn.has_pending_transmit());
+        let packets = conn
+            .poll_protected_one_rtt_transmit_batch(&mut builder, &keys, web_time::Instant::now(), 2)
+            .unwrap();
+        assert_eq!(packets.len(), 1);
+        assert!(!conn.has_pending_transmit());
     }
 
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]

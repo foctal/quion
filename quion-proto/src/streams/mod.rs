@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 
 use bytes::{Bytes, BytesMut};
 use web_time::{Duration, Instant};
@@ -116,9 +119,117 @@ impl Default for SendFlowController {
     }
 }
 
+// A short stream typically has one chunk in each direction. Keep that
+// descriptor inline and switch to a deque only when a second chunk arrives.
+// Once promoted, retain the deque to amortize growth on long-lived streams.
+#[derive(Debug, Default, Clone)]
+enum ChunkQueue<T> {
+    #[default]
+    Empty,
+    One(T),
+    Many(VecDeque<T>),
+}
+
+impl<T: PartialEq> PartialEq for ChunkQueue<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl<T: Eq> Eq for ChunkQueue<T> {}
+
+impl<T> ChunkQueue<T> {
+    fn is_empty(&self) -> bool {
+        self.front().is_none()
+    }
+
+    fn front(&self) -> Option<&T> {
+        match self {
+            Self::Empty => None,
+            Self::One(value) => Some(value),
+            Self::Many(queue) => queue.front(),
+        }
+    }
+
+    fn front_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Self::Empty => None,
+            Self::One(value) => Some(value),
+            Self::Many(queue) => queue.front_mut(),
+        }
+    }
+
+    fn back(&self) -> Option<&T> {
+        match self {
+            Self::Many(queue) => queue.back(),
+            _ => self.front(),
+        }
+    }
+
+    fn back_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Self::Many(queue) => queue.back_mut(),
+            _ => self.front_mut(),
+        }
+    }
+
+    fn push_front(&mut self, item: T) {
+        match self {
+            Self::Empty => *self = Self::One(item),
+            Self::One(value) => {
+                let old = std::mem::replace(value, item);
+                self.push_back(old);
+            }
+            Self::Many(queue) => queue.push_front(item),
+        }
+    }
+
+    fn push_back(&mut self, item: T) {
+        match self {
+            Self::Empty => *self = Self::One(item),
+            Self::One(_) => {
+                let first = self.pop_front().unwrap();
+                *self = Self::Many(VecDeque::from([first, item]));
+            }
+            Self::Many(queue) => queue.push_back(item),
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<T> {
+        match self {
+            Self::Many(queue) => queue.pop_front(),
+            _ => match std::mem::take(self) {
+                Self::One(value) => Some(value),
+                _ => None,
+            },
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        let (single, many) = match self {
+            Self::Empty => (None, None),
+            Self::One(value) => (Some(value), None),
+            Self::Many(queue) => (None, Some(queue)),
+        };
+        single.into_iter().chain(many.into_iter().flatten())
+    }
+
+    fn retain_mut(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
+        match self {
+            Self::Empty => {}
+            Self::One(value) => {
+                if !keep(value) {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(queue) => queue.retain_mut(keep),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SendBuffer {
-    chunks: VecDeque<BytesMut>,
+    chunks: ChunkQueue<BytesMut>,
     queued_len: usize,
     next_offset: u64,
     final_offset: Option<u64>,
@@ -127,6 +238,19 @@ pub struct SendBuffer {
 
 impl SendBuffer {
     pub fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        self.write_aligned(bytes, SEND_BUFFER_CHUNK_SIZE)
+    }
+
+    pub(crate) fn write_aligned(&mut self, bytes: &[u8], frame_size: usize) -> Result<usize> {
+        // Keep full frames in a single allocation so splitting them is
+        // zero-copy. Changes in MTU or credit can still require stitching.
+        let chunk_size = if bytes.len() >= SEND_BUFFER_CHUNK_SIZE
+            && (1..=SEND_BUFFER_CHUNK_SIZE).contains(&frame_size)
+        {
+            SEND_BUFFER_CHUNK_SIZE - SEND_BUFFER_CHUNK_SIZE % frame_size
+        } else {
+            SEND_BUFFER_CHUNK_SIZE
+        };
         let queued_end = self
             .next_offset
             .checked_add(self.queued_len as u64)
@@ -140,26 +264,25 @@ impl SendBuffer {
         }
 
         let mut remaining = bytes;
-        if self.chunks.capacity() == 0 && !remaining.is_empty() {
-            // Most request streams need one chunk. VecDeque's default first
-            // growth reserves four descriptors, which then remain live for
-            // the lifetime of an otherwise drained stream.
-            self.chunks
-                .reserve_exact(remaining.len().div_ceil(SEND_BUFFER_CHUNK_SIZE));
+        if matches!(self.chunks, ChunkQueue::Empty) && remaining.len() > chunk_size {
+            self.chunks = ChunkQueue::Many(VecDeque::with_capacity(
+                remaining.len().div_ceil(chunk_size),
+            ));
         }
         while !remaining.is_empty() {
-            let available = self.chunks.back().map_or(0, |chunk| {
-                SEND_BUFFER_CHUNK_SIZE.saturating_sub(chunk.len())
-            });
+            let available = self
+                .chunks
+                .back()
+                .map_or(0, |chunk| chunk_size.saturating_sub(chunk.len()));
             if available == 0 {
-                let capacity = if remaining.len() >= SEND_BUFFER_CHUNK_SIZE {
-                    SEND_BUFFER_CHUNK_SIZE
+                let capacity = if remaining.len() >= chunk_size {
+                    chunk_size
                 } else {
                     remaining
                         .len()
                         .max(MIN_SEND_BUFFER_CHUNK_SIZE)
                         .next_power_of_two()
-                        .min(SEND_BUFFER_CHUNK_SIZE)
+                        .min(chunk_size)
                 };
                 self.chunks.push_back(BytesMut::with_capacity(capacity));
                 continue;
@@ -172,7 +295,7 @@ impl SendBuffer {
                         .capacity()
                         .saturating_mul(2)
                         .max(required)
-                        .min(SEND_BUFFER_CHUNK_SIZE);
+                        .min(chunk_size);
                     chunk.reserve(target - chunk.len());
                 }
                 chunk.extend_from_slice(&remaining[..take]);
@@ -254,13 +377,12 @@ impl SendBuffer {
         }
 
         let offset = self.next_offset;
-        let frame_bytes = if self.chunks.front()?.len() >= take {
-            let chunk = self.chunks.front_mut()?;
-            let frame = chunk.split_to(take).freeze();
-            if chunk.is_empty() {
-                self.chunks.pop_front();
-            }
-            frame
+        let head_len = self.chunks.front()?.len();
+        let frame_bytes = if head_len == take {
+            // A complete chunk needs no shared allocation for a split tail.
+            self.chunks.pop_front()?.freeze()
+        } else if head_len > take {
+            self.chunks.front_mut()?.split_to(take).freeze()
         } else {
             bytes.clear();
             if bytes.capacity() < take {
@@ -334,13 +456,13 @@ impl SendBuffer {
             return;
         }
         if keep == 0 {
-            self.chunks.clear();
+            self.chunks = ChunkQueue::Empty;
             self.queued_len = 0;
             return;
         }
 
         let mut remaining = keep;
-        let mut retained = VecDeque::new();
+        let mut retained = ChunkQueue::Empty;
         while remaining > 0 {
             let Some(mut chunk) = self.chunks.pop_front() else {
                 debug_assert_eq!(remaining, 0);
@@ -368,11 +490,95 @@ impl SendBuffer {
     }
 }
 
+// A fragment can leave a delivery range behind even after its payload
+// is released. Standalone assemblers also need a finite admission limit.
+const MAX_REASSEMBLY_SLOTS_PER_STREAM: usize = 16_384;
+
+/// Shared admission control for receive reassembly across connections.
+/// Each slot covers a buffered fragment and its possible delivery history.
+/// Implementations must be nonblocking and must not reenter the connection.
+pub trait ReassemblyBudget: std::fmt::Debug + Send + Sync {
+    /// Reserve all requested slots or return false without changing the budget.
+    fn try_acquire(&self, slots: usize) -> bool;
+    /// Return previously reserved slots.
+    fn release(&self, slots: usize);
+}
+
+#[derive(Debug)]
+struct ReassemblyUsage {
+    used: usize,
+    limit: usize,
+    shared: Option<Arc<dyn ReassemblyBudget>>,
+}
+
+impl ReassemblyUsage {
+    fn new(limit: usize) -> Self {
+        Self {
+            used: 0,
+            limit,
+            shared: None,
+        }
+    }
+
+    fn reserve(&mut self, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        if count > self.limit.saturating_sub(self.used)
+            || self
+                .shared
+                .as_ref()
+                .is_some_and(|budget| !budget.try_acquire(count))
+        {
+            return Err(CodecError::BufferLimitExceeded);
+        }
+        self.used += count;
+        Ok(())
+    }
+
+    fn release(&mut self, count: usize) {
+        if count > 0 {
+            self.used -= count;
+            if let Some(shared) = &self.shared {
+                shared.release(count);
+            }
+        }
+    }
+}
+
+impl Drop for ReassemblyUsage {
+    fn drop(&mut self) {
+        self.release(self.used);
+    }
+}
+
+// Standalone StreamMap snapshots own their logical counts. Only the
+// connection itself can attach a live endpoint reservation.
+impl Clone for ReassemblyUsage {
+    fn clone(&self) -> Self {
+        Self {
+            used: self.used,
+            limit: self.limit,
+            shared: None,
+        }
+    }
+}
+
+impl PartialEq for ReassemblyUsage {
+    fn eq(&self, other: &Self) -> bool {
+        self.used == other.used && self.limit == other.limit
+    }
+}
+
+impl Eq for ReassemblyUsage {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecvAssembler {
-    contiguous_chunks: VecDeque<(u64, Bytes)>,
+    contiguous_chunks: ChunkQueue<(u64, Bytes)>,
     sparse_chunks: BTreeMap<u64, Bytes>,
+    delivered_prefix: u64,
     delivered: RangeSet,
+    slots: usize,
     final_offset: Option<u64>,
     buffered_bytes: usize,
     max_buffered_bytes: usize,
@@ -381,9 +587,11 @@ pub struct RecvAssembler {
 impl RecvAssembler {
     pub const fn new(max_buffered_bytes: usize) -> Self {
         Self {
-            contiguous_chunks: VecDeque::new(),
+            contiguous_chunks: ChunkQueue::Empty,
             sparse_chunks: BTreeMap::new(),
+            delivered_prefix: 0,
             delivered: RangeSet::new(),
+            slots: 0,
             final_offset: None,
             buffered_bytes: 0,
             max_buffered_bytes,
@@ -391,7 +599,13 @@ impl RecvAssembler {
     }
 
     pub fn insert(&mut self, offset: u64, bytes: impl Into<Bytes>, fin: bool) -> Result<u64> {
-        self.insert_with_additional_limit(offset, bytes.into(), fin, usize::MAX)
+        self.insert_with_additional_limit(
+            offset,
+            bytes.into(),
+            fin,
+            usize::MAX,
+            &mut ReassemblyUsage::new(usize::MAX),
+        )
     }
 
     fn insert_with_additional_limit(
@@ -400,6 +614,7 @@ impl RecvAssembler {
         bytes: Bytes,
         fin: bool,
         max_additional_buffered_bytes: usize,
+        usage: &mut ReassemblyUsage,
     ) -> Result<u64> {
         let end = offset
             .checked_add(bytes.len() as u64)
@@ -445,16 +660,9 @@ impl RecvAssembler {
                 .range(..end)
                 .next_back()
                 .is_some_and(|(&start, chunk)| start.saturating_add(chunk.len() as u64) > offset);
-            let overlaps_next = self
-                .sparse_chunks
-                .range(offset..)
-                .next()
-                .is_some_and(|(&start, _)| start < end);
-            let overlaps_delivered = self
-                .delivered
-                .iter()
-                .any(|(start, delivered_end)| start < end && offset < delivered_end);
-            if !overlaps_contiguous && !overlaps_previous && !overlaps_next && !overlaps_delivered {
+            let overlaps_delivered =
+                offset < self.delivered_prefix || self.delivered.overlaps(offset, end);
+            if !overlaps_contiguous && !overlaps_previous && !overlaps_delivered {
                 let len = bytes.len();
                 if len > max_additional_buffered_bytes
                     || self
@@ -464,6 +672,7 @@ impl RecvAssembler {
                 {
                     return Err(CodecError::Transport(TransportErrorCode::FlowControlError));
                 }
+                self.reserve_fragments(1, usage)?;
                 self.final_offset = prospective_final_offset;
                 self.buffered_bytes += len;
                 self.insert_chunk(offset, bytes);
@@ -475,7 +684,9 @@ impl RecvAssembler {
         let fragments = if bytes.is_empty() {
             Vec::new()
         } else {
-            let fragments = self.non_duplicate_fragments(offset, bytes)?;
+            let available = (MAX_REASSEMBLY_SLOTS_PER_STREAM - self.slots)
+                .min(usage.limit.saturating_sub(usage.used));
+            let fragments = self.non_duplicate_fragments(offset, bytes, available)?;
             let new_buffered_bytes = fragments
                 .iter()
                 .map(|(_, fragment)| fragment.len())
@@ -492,6 +703,7 @@ impl RecvAssembler {
             fragments
         };
 
+        self.reserve_fragments(fragments.len(), usage)?;
         self.final_offset = prospective_final_offset;
         for (start, fragment) in fragments {
             new_bytes += fragment.len() as u64;
@@ -499,6 +711,37 @@ impl RecvAssembler {
             self.insert_chunk(start, fragment);
         }
         Ok(new_bytes)
+    }
+
+    fn reserve_fragments(&mut self, count: usize, usage: &mut ReassemblyUsage) -> Result<()> {
+        if count > MAX_REASSEMBLY_SLOTS_PER_STREAM - self.slots {
+            return Err(CodecError::BufferLimitExceeded);
+        }
+        usage.reserve(count)?;
+        self.slots += count;
+        Ok(())
+    }
+
+    fn reclaim_slots(&mut self) {
+        // A partial read splits a fragment into a delivered prefix and
+        // its unread tail. They share the original slot, as another read
+        // of that tail can only extend or merge the same delivery range.
+        // Never increase the reservation on read or forget a live range.
+        let queued = match &mut self.contiguous_chunks {
+            ChunkQueue::Empty => 0,
+            ChunkQueue::One(_) => 1,
+            ChunkQueue::Many(queue) => {
+                // Do not let a drained queue pin its peak storage after
+                // the connection has reused its slots on another stream.
+                if queue.capacity() > 32 && queue.len() < queue.capacity() / 4 {
+                    queue.shrink_to_fit();
+                }
+                queue.len()
+            }
+        };
+        self.slots = self
+            .slots
+            .min(queued + self.sparse_chunks.len() + self.delivered.len());
     }
 
     pub fn read_ordered(&mut self, offset: &mut u64, max: usize) -> Option<Chunk> {
@@ -516,7 +759,7 @@ impl RecvAssembler {
         if out.is_empty() {
             return None;
         }
-        self.delivered.insert(old_offset, *offset);
+        self.record_delivery(old_offset, *offset);
         let fin = self.final_offset == Some(*offset);
         Some(Chunk {
             offset: old_offset,
@@ -544,7 +787,7 @@ impl RecvAssembler {
             let tail = bytes.split_off(take);
             self.insert_chunk(offset + take as u64, tail);
         }
-        self.delivered.insert(offset, offset + take as u64);
+        self.record_delivery(offset, offset + take as u64);
         Some(Chunk { offset, bytes, fin })
     }
 
@@ -559,17 +802,18 @@ impl RecvAssembler {
     fn discard_buffered(&mut self) -> usize {
         let discarded = self.buffered_bytes;
         self.buffered_bytes = 0;
-        self.contiguous_chunks.clear();
+        self.contiguous_chunks = ChunkQueue::Empty;
         self.sparse_chunks.clear();
+        self.delivered = RangeSet::new();
+        self.slots = 0;
         discarded
     }
 
     fn discard_after(&mut self, end: u64) {
-        for (start, bytes) in &mut self.contiguous_chunks {
+        self.contiguous_chunks.retain_mut(|(start, bytes)| {
             bytes.truncate(end.saturating_sub(*start).min(bytes.len() as u64) as usize);
-        }
-        self.contiguous_chunks
-            .retain(|(_, bytes)| !bytes.is_empty());
+            !bytes.is_empty()
+        });
         self.sparse_chunks.retain(|start, bytes| {
             bytes.truncate(end.saturating_sub(*start).min(bytes.len() as u64) as usize);
             !bytes.is_empty()
@@ -580,6 +824,7 @@ impl RecvAssembler {
             .map(|(_, bytes)| bytes.len())
             .sum::<usize>()
             + self.sparse_chunks.values().map(Bytes::len).sum::<usize>();
+        self.reclaim_slots();
     }
 
     pub fn set_final_offset(&mut self, end: u64) -> Result<()> {
@@ -594,59 +839,101 @@ impl RecvAssembler {
         }
     }
 
-    fn non_duplicate_fragments(&self, offset: u64, bytes: Bytes) -> Result<Vec<(u64, Bytes)>> {
-        let mut fragments = vec![(offset, bytes)];
-        for (delivered_start, delivered_end) in self.delivered.iter() {
-            fragments = fragments
-                .into_iter()
-                .flat_map(|(fragment_start, fragment)| {
-                    trim_known_overlap(fragment_start, fragment, delivered_start, delivered_end)
-                })
-                .collect();
-            if fragments.is_empty() {
-                return Ok(fragments);
+    fn record_delivery(&mut self, start: u64, end: u64) {
+        // In-order reads need just a high-water mark. Keep sparse deliveries
+        // separate until a read fills the gap preceding them.
+        if start == self.delivered_prefix {
+            self.delivered_prefix = end;
+            if self
+                .delivered
+                .iter()
+                .next()
+                .is_some_and(|(start, _)| start == end)
+                && let Some((_, next)) = self.delivered.pop_first()
+            {
+                self.delivered_prefix = next;
             }
+        } else {
+            self.delivered.insert(start, end);
         }
-        for (existing_start, existing) in self
+        self.reclaim_slots();
+    }
+
+    fn non_duplicate_fragments(
+        &self,
+        offset: u64,
+        bytes: Bytes,
+        available: usize,
+    ) -> Result<Vec<(u64, Bytes)>> {
+        let end = offset + bytes.len() as u64;
+        let mut cursor = offset.max(self.delivered_prefix);
+        let mut fragments = Vec::new();
+        if cursor >= end {
+            return Ok(fragments);
+        }
+
+        // Both sets are disjoint. Walk them once in offset order so a
+        // retransmission never rebuilds a fragment list for every overlap.
+        let front = self
             .contiguous_chunks
-            .iter()
-            .map(|(start, bytes)| (*start, bytes))
+            .front()
+            .map_or(0, |(start, _)| *start);
+        let mut queued = self
+            .sparse_chunks
+            .range(..front)
+            .map(|(&start, data)| (start, data))
+            .chain(
+                self.contiguous_chunks
+                    .iter()
+                    .map(|(start, data)| (*start, data)),
+            )
             .chain(
                 self.sparse_chunks
-                    .iter()
-                    .map(|(&start, bytes)| (start, bytes)),
+                    .range(front..)
+                    .map(|(&start, data)| (start, data)),
             )
-        {
-            let existing_end = existing_start + existing.len() as u64;
-            fragments = fragments
-                .into_iter()
-                .map(|(fragment_start, fragment)| {
-                    trim_existing_overlap(
-                        fragment_start,
-                        fragment,
-                        existing_start,
-                        existing_end,
-                        existing,
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .collect();
-            if fragments.is_empty() {
+            .peekable();
+        let mut delivered = self.delivered.iter().peekable();
+        while cursor < end {
+            let (start, stop, existing) = if let Some(&(start, stop)) = delivered.peek()
+                && queued.peek().is_none_or(|(next, _)| start < *next)
+            {
+                delivered.next();
+                (start, stop, None)
+            } else if let Some((start, data)) = queued.next() {
+                (start, start + data.len() as u64, Some(data))
+            } else {
+                (end, end, None)
+            };
+            if stop <= cursor {
+                continue;
+            }
+            if cursor < start {
+                if fragments.len() == available {
+                    return Err(CodecError::BufferLimitExceeded);
+                }
+                let until = end.min(start);
+                fragments.push((cursor, bytes.slice(byte_range(offset, cursor, until))));
+                cursor = until;
+            }
+            if cursor == end {
                 break;
             }
+            if let Some(data) = existing {
+                let until = end.min(stop);
+                if bytes[byte_range(offset, cursor, until)]
+                    != data[byte_range(start, cursor, until)]
+                {
+                    return Err(CodecError::Transport(TransportErrorCode::StreamStateError));
+                }
+            }
+            cursor = stop;
         }
         Ok(fragments)
     }
 
     fn insert_chunk(&mut self, offset: u64, bytes: Bytes) {
         if self.contiguous_chunks.is_empty() {
-            // Keep one-packet streams small; larger receive queues retain
-            // amortized geometric growth after their first chunk.
-            if self.contiguous_chunks.capacity() == 0 {
-                self.contiguous_chunks.reserve_exact(1);
-            }
             self.contiguous_chunks.push_back((offset, bytes));
             self.absorb_adjacent_sparse_chunks();
             return;
@@ -741,61 +1028,6 @@ impl Default for RecvAssembler {
     fn default() -> Self {
         Self::new(DEFAULT_MAX_RECV_BUFFERED_STREAM_DATA)
     }
-}
-
-fn trim_known_overlap(
-    fragment_start: u64,
-    fragment: Bytes,
-    existing_start: u64,
-    existing_end: u64,
-) -> Vec<(u64, Bytes)> {
-    let fragment_end = fragment_start + fragment.len() as u64;
-    if fragment_end <= existing_start || existing_end <= fragment_start {
-        return vec![(fragment_start, fragment)];
-    }
-
-    let overlap_start = fragment_start.max(existing_start);
-    let overlap_end = fragment_end.min(existing_end);
-    let before = (fragment_start < overlap_start).then(|| {
-        let len = (overlap_start - fragment_start) as usize;
-        (fragment_start, fragment.slice(..len))
-    });
-    let after = (overlap_end < fragment_end).then(|| {
-        let start = (overlap_end - fragment_start) as usize;
-        (overlap_end, fragment.slice(start..))
-    });
-    before.into_iter().chain(after).collect()
-}
-
-fn trim_existing_overlap(
-    fragment_start: u64,
-    fragment: Bytes,
-    existing_start: u64,
-    existing_end: u64,
-    existing: &[u8],
-) -> Result<Vec<(u64, Bytes)>> {
-    let fragment_end = fragment_start + fragment.len() as u64;
-    if fragment_end <= existing_start || existing_end <= fragment_start {
-        return Ok(vec![(fragment_start, fragment)]);
-    }
-
-    let overlap_start = fragment_start.max(existing_start);
-    let overlap_end = fragment_end.min(existing_end);
-    let fragment_overlap = byte_range(fragment_start, overlap_start, overlap_end);
-    let existing_overlap = byte_range(existing_start, overlap_start, overlap_end);
-    if fragment[fragment_overlap.clone()] != existing[existing_overlap] {
-        return Err(CodecError::Transport(TransportErrorCode::StreamStateError));
-    }
-
-    let before = (fragment_start < overlap_start).then(|| {
-        let len = (overlap_start - fragment_start) as usize;
-        (fragment_start, fragment.slice(..len))
-    });
-    let after = (overlap_end < fragment_end).then(|| {
-        let start = (overlap_end - fragment_start) as usize;
-        (overlap_end, fragment.slice(start..))
-    });
-    Ok(before.into_iter().chain(after).collect())
 }
 
 fn byte_range(base: u64, start: u64, end: u64) -> core::ops::Range<usize> {
@@ -924,15 +1156,29 @@ impl Default for RecvFlowController {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecvReset {
+    None,
+    Immediate(VarInt),
+    Reliable { code: VarInt, size: u64 },
+}
+
+impl RecvReset {
+    const fn code(self) -> Option<VarInt> {
+        match self {
+            Self::None => None,
+            Self::Immediate(code) | Self::Reliable { code, .. } => Some(code),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecvStreamState {
     assembler: RecvAssembler,
     flow: RecvFlowController,
-    read_offset: u64,
     delivered: u64,
     stopped: bool,
-    reset_error: Option<VarInt>,
-    reliable_reset: Option<(VarInt, u64)>,
+    reset: RecvReset,
     connection_released: u64,
 }
 
@@ -945,17 +1191,21 @@ impl RecvStreamState {
         Self {
             assembler: RecvAssembler::new(max_buffered_data),
             flow: RecvFlowController::new(max_stream_data),
-            read_offset: 0,
             delivered: 0,
             stopped: false,
-            reset_error: None,
-            reliable_reset: None,
+            reset: RecvReset::None,
             connection_released: 0,
         }
     }
 
     pub fn insert_frame(&mut self, offset: u64, data: impl Into<Bytes>, fin: bool) -> Result<u64> {
-        self.insert_frame_with_additional_limit(offset, data.into(), fin, usize::MAX)
+        self.insert_frame_with_additional_limit(
+            offset,
+            data.into(),
+            fin,
+            usize::MAX,
+            &mut ReassemblyUsage::new(usize::MAX),
+        )
     }
 
     fn insert_frame_with_additional_limit(
@@ -964,6 +1214,7 @@ impl RecvStreamState {
         data: Bytes,
         fin: bool,
         max_additional_buffered_bytes: usize,
+        usage: &mut ReassemblyUsage,
     ) -> Result<u64> {
         let received_before = self.flow.received();
         let len = data.len();
@@ -987,20 +1238,21 @@ impl RecvStreamState {
             self.flow.validate_frame(offset, len)?;
             return Ok(self.flow.received().saturating_sub(received_before));
         }
-        let data = if let Some((_, reliable)) = self.reliable_reset {
+        let data = if let Some(reliable) = self.reliable_size() {
             let keep = reliable.saturating_sub(offset).min(data.len() as u64) as usize;
             data.slice(..keep)
         } else {
             data
         };
-        if fin && self.reliable_reset.is_some() {
+        if fin && self.reliable_size().is_some() {
             self.assembler.set_final_offset(end)?;
         }
         self.assembler.insert_with_additional_limit(
             offset,
             data,
-            fin && self.reliable_reset.is_none(),
+            fin && self.reliable_size().is_none(),
             max_additional_buffered_bytes,
+            usage,
         )?;
         self.flow.validate_frame(offset, len)?;
         Ok(self.flow.received().saturating_sub(received_before))
@@ -1021,10 +1273,13 @@ impl RecvStreamState {
         now: Instant,
         smoothed_rtt: Duration,
     ) -> Option<(Chunk, Option<u64>)> {
-        let mut chunk = self.assembler.read_ordered(&mut self.read_offset, max)?;
+        // Filling a gap can advance the prefix past a previous unordered
+        // read. Always start at the assembler's first undelivered byte.
+        let mut offset = self.read_offset();
+        let mut chunk = self.assembler.read_ordered(&mut offset, max)?;
         // A reliable reset supplies a final size without promising graceful FIN.
         // Deliver its prefix first, then leave the reset observable to callers.
-        chunk.fin &= self.reliable_reset.is_none();
+        chunk.fin &= self.reliable_size().is_none();
         self.delivered = self.delivered.saturating_add(chunk.bytes.len() as u64);
         let new_limit = (!chunk.bytes.is_empty())
             .then(|| {
@@ -1046,14 +1301,7 @@ impl RecvStreamState {
         smoothed_rtt: Duration,
     ) -> Option<(Chunk, Option<u64>)> {
         let mut chunk = self.assembler.read_unordered(max)?;
-        self.read_offset = self
-            .assembler
-            .delivered
-            .iter()
-            .next()
-            .filter(|(start, _)| *start == 0)
-            .map_or(0, |(_, end)| end);
-        chunk.fin &= self.reliable_reset.is_none();
+        chunk.fin &= self.reliable_size().is_none();
         self.delivered = self.delivered.saturating_add(chunk.bytes.len() as u64);
         let new_limit = (!chunk.bytes.is_empty())
             .then(|| {
@@ -1072,11 +1320,9 @@ impl RecvStreamState {
     pub fn reset(&mut self, final_size: u64, error_code: VarInt) -> Result<u64> {
         let received_before = self.flow.received();
         if self
-            .reset_error
+            .reset
+            .code()
             .is_some_and(|existing| existing != error_code)
-            || self
-                .reliable_reset
-                .is_some_and(|(existing, _)| existing != error_code)
         {
             return Err(CodecError::Transport(TransportErrorCode::StreamStateError));
         }
@@ -1093,8 +1339,7 @@ impl RecvStreamState {
         self.assembler.set_final_offset(final_size)?;
         self.flow.validate_frame(final_size, 0)?;
         self.stopped = true;
-        self.reset_error = Some(error_code);
-        self.reliable_reset = None;
+        self.reset = RecvReset::Immediate(error_code);
         self.assembler.discard_buffered();
         Ok(self.flow.received().saturating_sub(received_before))
     }
@@ -1111,11 +1356,9 @@ impl RecvStreamState {
             ));
         }
         if self
-            .reset_error
+            .reset
+            .code()
             .is_some_and(|existing| existing != error_code)
-            || self
-                .reliable_reset
-                .is_some_and(|(existing, _)| existing != error_code)
         {
             return Err(CodecError::Transport(TransportErrorCode::StreamStateError));
         }
@@ -1131,26 +1374,28 @@ impl RecvStreamState {
         if self.stopped {
             return Ok(self.flow.received().saturating_sub(received_before));
         }
-        match self.reliable_reset {
-            Some((_, existing_reliable)) if reliable_size >= existing_reliable => {}
-            _ => self.reliable_reset = Some((error_code, reliable_size)),
-        }
-        if let Some((_, reliable)) = self.reliable_reset {
-            self.assembler.discard_after(reliable);
-        }
+        let size = self
+            .reliable_size()
+            .map_or(reliable_size, |old| old.min(reliable_size));
+        self.reset = RecvReset::Reliable {
+            code: error_code,
+            size,
+        };
+        self.assembler.discard_after(size);
         Ok(self.flow.received().saturating_sub(received_before))
     }
 
     fn take_connection_release(&mut self) -> u64 {
         let consumed = if self.stopped {
             self.flow.received()
-        } else if let Some((_, reliable)) = self.reliable_reset {
-            let prefix_read: u64 = self
+        } else if let Some(reliable) = self.reliable_size() {
+            let sparse_read: u64 = self
                 .assembler
                 .delivered
                 .iter()
                 .map(|(start, end)| end.min(reliable).saturating_sub(start.min(reliable)))
                 .sum();
+            let prefix_read = self.assembler.delivered_prefix.min(reliable) + sparse_read;
             self.flow.received().saturating_sub(reliable) + prefix_read
         } else {
             self.delivered
@@ -1161,7 +1406,7 @@ impl RecvStreamState {
     }
 
     pub const fn read_offset(&self) -> u64 {
-        self.read_offset
+        self.assembler.delivered_prefix
     }
 
     pub const fn delivered(&self) -> u64 {
@@ -1173,19 +1418,16 @@ impl RecvStreamState {
     }
 
     pub const fn reset_error(&self) -> Option<VarInt> {
-        match self.reliable_reset {
-            Some((error_code, reliable_size)) if self.read_offset >= reliable_size => {
-                Some(error_code)
-            }
-            Some(_) => None,
-            None => self.reset_error,
+        match self.reset {
+            RecvReset::Reliable { size, .. } if self.read_offset() < size => None,
+            reset => reset.code(),
         }
     }
 
     pub const fn reliable_size(&self) -> Option<u64> {
-        match self.reliable_reset {
-            Some((_, reliable_size)) => Some(reliable_size),
-            None => None,
+        match self.reset {
+            RecvReset::Reliable { size, .. } => Some(size),
+            _ => None,
         }
     }
 
@@ -1212,9 +1454,44 @@ impl Default for RecvStreamState {
     }
 }
 
+// A single read usually retires one receive stream. A delayed ACK can
+// retire several send streams together. Bound the number of cached boxes
+// independently of the peer's stream limit and discard all old state.
+#[derive(Debug, Default)]
+pub(crate) struct StreamSpares<T, const LIMIT: usize>(smallvec::SmallVec<[Box<T>; 1]>);
+
+impl<T: Default, const LIMIT: usize> StreamSpares<T, LIMIT> {
+    pub(crate) fn take(&mut self) -> Box<T> {
+        self.0.pop().unwrap_or_default()
+    }
+
+    pub(crate) fn recycle(&mut self, mut stream: Box<T>) {
+        if self.0.len() < LIMIT {
+            *stream = T::default();
+            self.0.push(stream);
+        }
+    }
+}
+
+// Allocation history is not part of StreamMap's logical value.
+impl<T, const LIMIT: usize> Clone for StreamSpares<T, LIMIT> {
+    fn clone(&self) -> Self {
+        Self(smallvec::SmallVec::new())
+    }
+}
+
+impl<T, const LIMIT: usize> PartialEq for StreamSpares<T, LIMIT> {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl<T, const LIMIT: usize> Eq for StreamSpares<T, LIMIT> {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamMap {
-    recv: BTreeMap<StreamId, RecvStreamState>,
+    recv: BTreeMap<StreamId, Box<RecvStreamState>>,
+    spare: StreamSpares<RecvStreamState, 1>,
     closed_recv: [RangeSet; 4],
     accepted: VecDeque<StreamId>,
     locally_opened: std::collections::BTreeSet<StreamId>,
@@ -1228,7 +1505,7 @@ pub struct StreamMap {
     max_recv_buffered_stream_data_per_connection: usize,
     max_stream_receive_window: u64,
     recv_buffered_stream_data: usize,
-    max_metadata_entries: usize,
+    reassembly: ReassemblyUsage,
     released_connection_credit: u64,
 }
 
@@ -1236,6 +1513,7 @@ impl StreamMap {
     pub fn new(initial_max_stream_data: u64) -> Self {
         Self {
             recv: BTreeMap::new(),
+            spare: StreamSpares::default(),
             closed_recv: std::array::from_fn(|_| RangeSet::default()),
             accepted: VecDeque::new(),
             locally_opened: std::collections::BTreeSet::new(),
@@ -1249,7 +1527,7 @@ impl StreamMap {
             max_recv_buffered_stream_data_per_connection: DEFAULT_MAX_RECV_BUFFERED_STREAM_DATA,
             max_stream_receive_window: DEFAULT_MAX_RECV_BUFFERED_STREAM_DATA as u64,
             recv_buffered_stream_data: 0,
-            max_metadata_entries: 16_384,
+            reassembly: ReassemblyUsage::new(16_384),
             released_connection_credit: 0,
         }
     }
@@ -1266,9 +1544,21 @@ impl StreamMap {
         self.max_recv_buffered_stream_data_per_connection = max_bytes;
     }
 
-    /// Limits receive state, local registrations, and closed-stream ranges.
+    pub(crate) fn attach_reassembly_budget(&mut self, budget: Arc<dyn ReassemblyBudget>) -> bool {
+        if let Some(current) = &self.reassembly.shared {
+            return Arc::ptr_eq(current, &budget);
+        }
+        if self.reassembly.used != 0 && !budget.try_acquire(self.reassembly.used) {
+            return false;
+        }
+        self.reassembly.shared = Some(budget);
+        true
+    }
+
+    /// Limits receive states, registrations and closed ranges together.
+    /// The same limit separately bounds reassembly slots across streams.
     pub fn set_max_metadata_entries(&mut self, limit: usize) {
-        self.max_metadata_entries = limit;
+        self.reassembly.limit = limit;
     }
 
     fn collect_connection_release(&mut self, stream_id: StreamId) {
@@ -1291,6 +1581,7 @@ impl StreamMap {
 
     pub(crate) fn clear(&mut self) {
         self.recv.clear();
+        self.reassembly.release(self.reassembly.used);
         self.closed_recv = std::array::from_fn(|_| RangeSet::default());
         self.accepted.clear();
         self.locally_opened.clear();
@@ -1323,7 +1614,7 @@ impl StreamMap {
     /// is delivered to its existing receive half rather than the accept queue.
     pub fn register_local_stream(&mut self, stream_id: StreamId) -> Result<()> {
         if !self.locally_opened.contains(&stream_id)
-            && self.metadata_entries() >= self.max_metadata_entries
+            && self.metadata_entries() >= self.reassembly.limit
         {
             return Err(CodecError::BufferLimitExceeded);
         }
@@ -1350,58 +1641,54 @@ impl StreamMap {
             return Ok(0);
         }
         let data = data.into();
-        let is_new = !self.recv.contains_key(&stream_id);
-        if is_new {
-            self.validate_new_recv_stream(stream_id)?;
-        }
-        if is_new {
-            let initial_max_stream_data = self.initial_max_stream_data(stream_id);
-            self.recv.insert(stream_id, {
-                let mut stream = RecvStreamState::with_max_buffered_data(
-                    initial_max_stream_data,
-                    self.max_recv_buffered_stream_data,
-                );
-                stream.flow.set_max_window(self.max_stream_receive_window);
-                stream
-            });
-        }
         let remaining = self
             .max_recv_buffered_stream_data_per_connection
             .saturating_sub(self.recv_buffered_stream_data);
-        let buffered_before = self
-            .recv
-            .get(&stream_id)
-            .map_or(0, RecvStreamState::buffered_bytes);
-        let result = self
-            .recv
-            .get_mut(&stream_id)
-            .ok_or(CodecError::Transport(TransportErrorCode::InternalError))?
-            .insert_frame_with_additional_limit(offset, data, fin, remaining);
-        let new_bytes = match result {
-            Ok(new_bytes) => new_bytes,
-            Err(error) => {
-                if is_new {
-                    self.recv.remove(&stream_id);
+        let (new_bytes, buffered_delta, released, finished) =
+            if let Some(stream) = self.recv.get_mut(&stream_id) {
+                let before = stream.buffered_bytes();
+                let new_bytes = stream.insert_frame_with_additional_limit(
+                    offset,
+                    data,
+                    fin,
+                    remaining,
+                    &mut self.reassembly,
+                )?;
+                (
+                    new_bytes,
+                    stream.buffered_bytes().saturating_sub(before),
+                    stream.take_connection_release(),
+                    stream.stopped && stream.final_offset().is_some(),
+                )
+            } else {
+                self.validate_new_recv_stream(stream_id)?;
+                let mut stream = self.spare.take();
+                *stream = RecvStreamState::with_max_buffered_data(
+                    self.initial_max_stream_data(stream_id),
+                    self.max_recv_buffered_stream_data,
+                );
+                stream.flow.set_max_window(self.max_stream_receive_window);
+                // Publish a new stream only once the first frame passes all limits.
+                let new_bytes = stream.insert_frame_with_additional_limit(
+                    offset,
+                    data,
+                    fin,
+                    remaining,
+                    &mut self.reassembly,
+                )?;
+                let buffered = stream.buffered_bytes();
+                let released = stream.take_connection_release();
+                self.recv.insert(stream_id, stream);
+                if !self.locally_opened.contains(&stream_id) {
+                    self.accepted.push_back(stream_id);
                 }
-                return Err(error);
-            }
-        };
-        let buffered_after = self
-            .recv
-            .get(&stream_id)
-            .map_or(0, RecvStreamState::buffered_bytes);
+                (new_bytes, buffered, released, false)
+            };
         self.recv_buffered_stream_data = self
             .recv_buffered_stream_data
-            .saturating_add(buffered_after.saturating_sub(buffered_before));
-        self.collect_connection_release(stream_id);
-        if is_new && !self.locally_opened.contains(&stream_id) {
-            self.accepted.push_back(stream_id);
-        }
-        if self
-            .recv
-            .get(&stream_id)
-            .is_some_and(|stream| stream.stopped && stream.final_offset().is_some())
-        {
+            .saturating_add(buffered_delta);
+        self.released_connection_credit += released;
+        if finished {
             self.close_recv_stream(stream_id);
         }
         Ok(new_bytes)
@@ -1468,17 +1755,19 @@ impl StreamMap {
     ) -> Option<(Chunk, Option<u64>)> {
         let (mut result, terminal) = {
             let stream = self.recv.get_mut(&stream_id)?;
+            let slots = stream.assembler.slots;
             let result = stream.read_ordered_with_flow_update_at(max, now, smoothed_rtt)?;
+            self.reassembly.release(slots - stream.assembler.slots);
             // Keep a reliable reset's reason until stop/drop, just as for an
             // ordinary reset. Consuming its final byte must not erase the error.
             let terminal = stream.final_offset() == Some(stream.delivered())
                 && stream.reliable_size().is_none();
+            self.released_connection_credit += stream.take_connection_release();
             (result, terminal)
         };
         self.recv_buffered_stream_data = self
             .recv_buffered_stream_data
             .saturating_sub(result.0.bytes.len());
-        self.collect_connection_release(stream_id);
         if terminal {
             result.1 = None;
             self.close_recv_stream(stream_id);
@@ -1508,17 +1797,19 @@ impl StreamMap {
     ) -> Option<(Chunk, Option<u64>)> {
         let (mut result, terminal) = {
             let stream = self.recv.get_mut(&stream_id)?;
+            let slots = stream.assembler.slots;
             let result = stream.read_unordered_with_flow_update_at(max, now, smoothed_rtt)?;
+            self.reassembly.release(slots - stream.assembler.slots);
             // Keep a reliable reset's reason until stop/drop, just as for an
             // ordinary reset. Consuming its final byte must not erase the error.
             let terminal = stream.final_offset() == Some(stream.delivered())
                 && stream.reliable_size().is_none();
+            self.released_connection_credit += stream.take_connection_release();
             (result, terminal)
         };
         self.recv_buffered_stream_data = self
             .recv_buffered_stream_data
             .saturating_sub(result.0.bytes.len());
-        self.collect_connection_release(stream_id);
         if terminal {
             result.1 = None;
             self.close_recv_stream(stream_id);
@@ -1527,7 +1818,7 @@ impl StreamMap {
     }
 
     pub fn recv_stream(&self, stream_id: StreamId) -> Option<&RecvStreamState> {
-        self.recv.get(&stream_id)
+        self.recv.get(&stream_id).map(Box::as_ref)
     }
 
     pub(crate) fn is_recv_stream_closed(&self, stream_id: StreamId) -> bool {
@@ -1551,6 +1842,7 @@ impl StreamMap {
             self.receive_stream_frame(stream_id, 0, Bytes::new(), false)?;
         }
         if let Some(stream) = self.recv.get_mut(&stream_id) {
+            self.reassembly.release(stream.assembler.slots);
             let discarded = stream.stop();
             self.recv_buffered_stream_data =
                 self.recv_buffered_stream_data.saturating_sub(discarded);
@@ -1583,10 +1875,9 @@ impl StreamMap {
         if is_new {
             self.validate_new_recv_stream(stream_id)?;
         }
-        let buffered_before = self
-            .recv
-            .get(&stream_id)
-            .map_or(0, RecvStreamState::buffered_bytes);
+        let (buffered_before, slots_before) = self.recv.get(&stream_id).map_or((0, 0), |stream| {
+            (stream.buffered_bytes(), stream.assembler.slots)
+        });
         let initial_max_stream_data = self.initial_max_stream_data(stream_id);
         let result = self
             .recv
@@ -1597,7 +1888,7 @@ impl StreamMap {
                     self.max_recv_buffered_stream_data,
                 );
                 stream.flow.set_max_window(self.max_stream_receive_window);
-                stream
+                Box::new(stream)
             })
             .reset(final_size, error_code);
         let newly_accounted = match result {
@@ -1609,6 +1900,7 @@ impl StreamMap {
                 return Err(error);
             }
         };
+        self.reassembly.release(slots_before);
         self.recv_buffered_stream_data = self
             .recv_buffered_stream_data
             .saturating_sub(buffered_before);
@@ -1636,10 +1928,9 @@ impl StreamMap {
         if is_new {
             self.validate_new_recv_stream(stream_id)?;
         }
-        let buffered_before = self
-            .recv
-            .get(&stream_id)
-            .map_or(0, RecvStreamState::buffered_bytes);
+        let (buffered_before, slots_before) = self.recv.get(&stream_id).map_or((0, 0), |stream| {
+            (stream.buffered_bytes(), stream.assembler.slots)
+        });
         let initial_max_stream_data = self.initial_max_stream_data(stream_id);
         let result = self
             .recv
@@ -1650,7 +1941,7 @@ impl StreamMap {
                     self.max_recv_buffered_stream_data,
                 );
                 stream.flow.set_max_window(self.max_stream_receive_window);
-                stream
+                Box::new(stream)
             })
             .reset_at(final_size, reliable_size, error_code);
         let newly_accounted = match result {
@@ -1662,10 +1953,10 @@ impl StreamMap {
                 return Err(error);
             }
         };
-        let buffered_after = self
-            .recv
-            .get(&stream_id)
-            .map_or(0, RecvStreamState::buffered_bytes);
+        let (buffered_after, slots_after) = self.recv.get(&stream_id).map_or((0, 0), |stream| {
+            (stream.buffered_bytes(), stream.assembler.slots)
+        });
+        self.reassembly.release(slots_before - slots_after);
         self.recv_buffered_stream_data = self
             .recv_buffered_stream_data
             .saturating_sub(buffered_before.saturating_sub(buffered_after));
@@ -1704,6 +1995,8 @@ impl StreamMap {
             self.recv_buffered_stream_data = self
                 .recv_buffered_stream_data
                 .saturating_sub(stream.buffered_bytes());
+            self.reassembly.release(stream.assembler.slots);
+            self.spare.recycle(stream);
         }
         self.accepted.retain(|accepted| *accepted != stream_id);
         self.locally_opened.remove(&stream_id);
@@ -1730,7 +2023,7 @@ impl StreamMap {
                 return Err(CodecError::Transport(TransportErrorCode::StreamLimitError));
             }
         }
-        if self.metadata_entries() >= self.max_metadata_entries {
+        if self.metadata_entries() >= self.reassembly.limit {
             return Err(CodecError::BufferLimitExceeded);
         }
         Ok(())
@@ -1773,6 +2066,202 @@ impl Default for StreamMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_reassembly_limits_and_reuses_fragment_slots() {
+        let mut recv = RecvAssembler::default();
+        let limit = MAX_REASSEMBLY_SLOTS_PER_STREAM as u64;
+        for offset in 0..limit {
+            recv.insert(offset, &b"x"[..], false).unwrap();
+        }
+        assert_eq!(
+            recv.insert(limit, &b"y"[..], true),
+            Err(CodecError::BufferLimitExceeded)
+        );
+        assert_eq!(recv.final_offset(), None);
+        let mut cursor = 0;
+        while recv.read_ordered(&mut cursor, 1).is_some() {}
+        assert_eq!(cursor, limit);
+        assert_eq!(recv.slots, 0);
+        recv.insert(limit, &b"y"[..], true).unwrap();
+        assert!(recv.read_ordered(&mut cursor, 1).unwrap().fin);
+    }
+
+    #[test]
+    fn overlapping_delivery_and_buffered_ranges_preserve_validation() {
+        let mut recv = RecvAssembler::default();
+        recv.insert(2, &b"cd"[..], false).unwrap();
+        recv.read_unordered(2).unwrap();
+        for i in [8, 5, 11] {
+            recv.insert(i, &b"abcdefghijkl"[i as usize..i as usize + 1], false)
+                .unwrap();
+        }
+        let before = recv.clone();
+        assert_eq!(
+            recv.insert(0, &b"abcdefghijkX"[..], true),
+            Err(CodecError::Transport(TransportErrorCode::StreamStateError))
+        );
+        assert_eq!(recv, before);
+        assert_eq!(recv.insert(0, &b"abcdefghijkl"[..], true), Ok(7));
+        let mut data = Vec::new();
+        while let Some(chunk) = recv.read_unordered(1) {
+            data.extend_from_slice(&chunk.bytes);
+        }
+        assert_eq!(data, b"abefghijkl");
+        assert_eq!(recv.slots, 0);
+    }
+
+    #[test]
+    fn interleaved_retransmissions_and_unordered_reads_deliver_each_byte_once() {
+        let source: Vec<u8> = (0..128).collect();
+        let mut recv = RecvAssembler::default();
+        let mut accepted = [false; 128];
+        let mut delivered = [false; 128];
+        let mut seed = 0x5eed_u64;
+        for step in 0..500 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let start = (seed as usize) % source.len();
+            let end = (start + 1 + ((seed >> 32) as usize % 16)).min(source.len());
+            let newly_accounted = recv
+                .insert(
+                    start as u64,
+                    Bytes::copy_from_slice(&source[start..end]),
+                    false,
+                )
+                .unwrap();
+            let expected_new = accepted[start..end].iter().filter(|seen| !**seen).count();
+            assert_eq!(newly_accounted as usize, expected_new, "step {step}");
+            accepted[start..end].fill(true);
+            if step % 3 == 0
+                && let Some(chunk) = recv.read_unordered(1 + step % 7)
+            {
+                for (index, byte) in chunk.bytes.iter().enumerate() {
+                    let offset = chunk.offset as usize + index;
+                    assert_eq!(*byte, source[offset]);
+                    assert!(!std::mem::replace(&mut delivered[offset], true));
+                }
+            }
+        }
+        while let Some(chunk) = recv.read_unordered(8) {
+            for (index, byte) in chunk.bytes.iter().enumerate() {
+                let offset = chunk.offset as usize + index;
+                assert_eq!(*byte, source[offset]);
+                assert!(!std::mem::replace(&mut delivered[offset], true));
+            }
+        }
+        assert_eq!(accepted, delivered);
+        assert_eq!(recv.slots, recv.delivered.len());
+    }
+
+    #[test]
+    fn reset_releases_only_discarded_reassembly_slots() {
+        let mut streams = StreamMap::new(64);
+        let id = StreamId(VarInt::from_u32(1));
+        let code = VarInt::from_u32(42);
+        streams
+            .receive_stream_frame(id, 0, &b"ab"[..], false)
+            .unwrap();
+        streams
+            .receive_stream_frame(id, 3, &b"de"[..], false)
+            .unwrap();
+        streams.reset_stream_at(id, 5, 2, code).unwrap();
+        assert_eq!(streams.reassembly.used, 1);
+        streams.reset_stream(id, 5, code).unwrap();
+        assert_eq!(streams.reassembly.used, 0);
+        streams.stop_recv_stream(id).unwrap();
+        assert_eq!(streams.reassembly.used, 0);
+    }
+
+    #[test]
+    fn unordered_history_obeys_the_connection_metadata_limit() {
+        let mut streams = StreamMap::new(64);
+        streams.set_max_metadata_entries(2);
+        let a = StreamId(VarInt::from_u32(1));
+        let b = StreamId(VarInt::from_u32(5));
+        streams
+            .receive_stream_frame(a, 2, &b"ab"[..], false)
+            .unwrap();
+        assert_eq!(
+            streams
+                .read_unordered_with_flow_update(a, 1)
+                .unwrap()
+                .0
+                .bytes,
+            &b"a"[..]
+        );
+        assert_eq!(
+            streams
+                .read_unordered_with_flow_update(a, 1)
+                .unwrap()
+                .0
+                .bytes,
+            &b"b"[..]
+        );
+        streams
+            .receive_stream_frame(b, 3, &b"cd"[..], false)
+            .unwrap();
+        streams.read_unordered_with_flow_update(b, 2).unwrap();
+        assert_eq!(streams.recv_buffered_stream_data(), 0);
+        let before = streams.clone();
+        assert_eq!(streams.receive_stream_frame(a, 2, &b"ab"[..], false), Ok(0));
+        assert_eq!(
+            streams.receive_stream_frame(a, 6, &b"ef"[..], true),
+            Err(CodecError::BufferLimitExceeded)
+        );
+        assert_eq!(streams, before);
+        streams.stop_recv_stream(b).unwrap();
+        streams
+            .receive_stream_frame(a, 0, &b"xy"[..], false)
+            .unwrap();
+        streams.read_unordered_with_flow_update(a, 2).unwrap();
+        assert_eq!(streams.recv_stream(a).unwrap().read_offset(), 4);
+        streams
+            .receive_stream_frame(a, 6, &b"ef"[..], true)
+            .unwrap();
+    }
+
+    #[test]
+    fn reassembly_admission_counts_all_new_fragments_before_commit() {
+        let mut streams = StreamMap::new(64);
+        streams.set_max_metadata_entries(2);
+        let id = StreamId(VarInt::from_u32(1));
+        streams
+            .receive_stream_frame(id, 2, &b"cd"[..], false)
+            .unwrap();
+        let before = streams.clone();
+        assert_eq!(
+            streams.receive_stream_frame(id, 0, &b"abcdef"[..], true),
+            Err(CodecError::BufferLimitExceeded)
+        );
+        assert_eq!(streams, before);
+        streams
+            .receive_stream_frame(id, 0, &b"abcd"[..], false)
+            .unwrap();
+        assert_eq!(streams.read_ordered(id, 2).unwrap().bytes, &b"ab"[..]);
+        streams
+            .receive_stream_frame(id, 4, &b"ef"[..], true)
+            .unwrap();
+        assert_eq!(streams.read_ordered(id, 2).unwrap().bytes, &b"cd"[..]);
+        assert!(streams.read_ordered(id, 2).unwrap().fin);
+    }
+
+    #[test]
+    fn ordered_gap_fill_advances_past_already_delivered_bytes() {
+        let mut stream = RecvStreamState::new(16);
+        stream.insert_frame(2, &b"cd"[..], false).unwrap();
+        assert_eq!(
+            stream.read_unordered_with_flow_update(2).unwrap().0.offset,
+            2
+        );
+        stream.insert_frame(0, &b"abcdef"[..], true).unwrap();
+        assert_eq!(stream.read_ordered(2).unwrap().bytes, &b"ab"[..]);
+        assert_eq!(stream.read_offset(), 4);
+        let end = stream.read_ordered(2).unwrap();
+        assert_eq!(end.bytes, &b"ef"[..]);
+        assert!(end.fin);
+        assert_eq!(stream.delivered(), 6);
+        assert_eq!(stream.take_connection_release(), 6);
+    }
 
     #[test]
     fn reliable_reset_after_unordered_delivery_does_not_wait_for_consumed_bytes() {
@@ -1876,6 +2365,23 @@ mod tests {
     }
 
     #[test]
+    fn chunk_queue_preserves_order_during_promotion_and_reuse() {
+        let mut queue = ChunkQueue::default();
+        queue.push_back(2);
+        assert!(matches!(queue, ChunkQueue::One(2)));
+        queue.push_front(1);
+        queue.push_back(3);
+        assert_eq!(queue.pop_front(), Some(1));
+        queue.retain_mut(|n| *n != 2);
+        assert_eq!(queue, ChunkQueue::One(3));
+        assert_eq!(queue.pop_front(), Some(3));
+        assert_eq!(queue, ChunkQueue::Empty);
+        queue.push_front(4);
+        assert_eq!(queue.pop_front(), Some(4));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
     fn send_buffer_respects_flow_control_and_fin() {
         let mut flow = SendFlowController::new(5);
         let mut send = SendBuffer::default();
@@ -1896,11 +2402,36 @@ mod tests {
     }
 
     #[test]
+    fn aligned_writes_preserve_bytes_across_credit_and_frame_size_changes() {
+        let data: Vec<_> = (0..SEND_BUFFER_CHUNK_SIZE * 3 + 49)
+            .map(|n| (n % 251) as u8)
+            .collect();
+        let mut send = SendBuffer::default();
+        send.write_aligned(&data, 1388).unwrap();
+        assert_eq!(send.chunks.front().unwrap().len() % 1388, 0);
+        send.finish();
+        let mut flow = SendFlowController::new(101);
+        let first = send.poll_frame(&mut flow, 1388).unwrap();
+        assert_eq!(first.bytes.as_ref(), &data[..101]);
+        assert!(send.poll_frame(&mut flow, 1388).is_none());
+        flow.increase_limit(data.len() as u64);
+        let mut offset = 101;
+        while let Some(chunk) = send.poll_frame(&mut flow, 1136) {
+            assert_eq!(chunk.offset, offset as u64);
+            let end = offset + chunk.bytes.len();
+            assert_eq!(chunk.bytes.as_ref(), &data[offset..end]);
+            assert_eq!(chunk.fin, end == data.len());
+            offset = end;
+        }
+        assert_eq!(offset, data.len());
+    }
+
+    #[test]
     fn send_buffer_chunks_large_writes_and_truncates_reliable_reset() {
         let payload = vec![0x5a; SEND_BUFFER_CHUNK_SIZE * 2 + 17];
         let mut send = SendBuffer::default();
         send.write(&payload).unwrap();
-        assert_eq!(send.chunks.len(), 3);
+        assert_eq!(send.chunks.iter().count(), 3);
         assert_eq!(send.queued_len(), payload.len());
 
         let mut flow = SendFlowController::new(payload.len() as u64);
@@ -1924,15 +2455,18 @@ mod tests {
     fn send_buffer_adapts_chunk_capacity_to_small_writes() {
         let mut send = SendBuffer::default();
         send.write(&[0x5a; 32]).unwrap();
-        assert_eq!(send.chunks.len(), 1);
-        assert_eq!(send.chunks[0].capacity(), MIN_SEND_BUFFER_CHUNK_SIZE);
+        assert_eq!(send.chunks.iter().count(), 1);
+        assert_eq!(
+            send.chunks.front().unwrap().capacity(),
+            MIN_SEND_BUFFER_CHUNK_SIZE
+        );
 
         for _ in 0..31 {
             send.write(&[0x5a; 32]).unwrap();
         }
         assert_eq!(send.queued_len(), 1024);
-        assert_eq!(send.chunks.len(), 1);
-        assert_eq!(send.chunks[0].capacity(), 1024);
+        assert_eq!(send.chunks.iter().count(), 1);
+        assert_eq!(send.chunks.front().unwrap().capacity(), 1024);
     }
 
     #[test]
@@ -1940,7 +2474,7 @@ mod tests {
         let payload = [0x5a; 4096];
         let mut send = SendBuffer::default();
         send.write(&payload).unwrap();
-        let buffered_ptr = send.chunks[0].as_ptr();
+        let buffered_ptr = send.chunks.front().unwrap().as_ptr();
         let mut flow = SendFlowController::new(payload.len() as u64);
 
         let frame = send.poll_frame(&mut flow, 1200).unwrap();
@@ -1976,7 +2510,7 @@ mod tests {
                 .unwrap();
         }
 
-        assert_eq!(recv.contiguous_chunks.len(), 64);
+        assert_eq!(recv.contiguous_chunks.iter().count(), 64);
         assert!(recv.sparse_chunks.is_empty());
 
         let mut offset = 0;
@@ -1993,11 +2527,11 @@ mod tests {
         let mut recv = RecvAssembler::default();
         recv.insert(0, b"ab".to_vec(), false).unwrap();
         recv.insert(4, b"ef".to_vec(), true).unwrap();
-        assert_eq!(recv.contiguous_chunks.len(), 1);
+        assert_eq!(recv.contiguous_chunks.iter().count(), 1);
         assert_eq!(recv.sparse_chunks.len(), 1);
 
         recv.insert(2, b"cd".to_vec(), false).unwrap();
-        assert_eq!(recv.contiguous_chunks.len(), 3);
+        assert_eq!(recv.contiguous_chunks.iter().count(), 3);
         assert!(recv.sparse_chunks.is_empty());
 
         let mut offset = 0;
@@ -2089,6 +2623,21 @@ mod tests {
         assert_eq!(tail.bytes.as_ref(), b"efgh");
         assert!(tail.fin);
         assert_eq!(recv.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn filling_a_gap_absorbs_sparse_deliveries_into_the_prefix() {
+        let mut recv = RecvAssembler::new(32);
+        recv.insert(3, b"def".to_vec(), false).unwrap();
+        assert_eq!(recv.read_unordered(3).unwrap().bytes.as_ref(), b"def");
+        assert_eq!(recv.insert(0, b"abcdefghi".to_vec(), true).unwrap(), 6);
+        assert_eq!(recv.read_unordered(3).unwrap().bytes.as_ref(), b"abc");
+        assert_eq!(recv.delivered_prefix, 6);
+        assert!(recv.delivered.is_empty());
+        assert_eq!(recv.read_unordered(3).unwrap().bytes.as_ref(), b"ghi");
+        assert_eq!(recv.delivered_prefix, 9);
+        assert_eq!(recv.insert(0, b"abcdefghi".to_vec(), true).unwrap(), 0);
+        assert!(recv.read_unordered(3).is_none());
     }
 
     #[test]
@@ -2380,6 +2929,39 @@ mod tests {
             streams.recv_stream(stream_id).unwrap().reset_error(),
             Some(VarInt::from_u32(42))
         );
+    }
+
+    #[test]
+    fn recycled_receive_state_drops_offsets_credit_and_previous_limits() {
+        let mut streams = StreamMap::new(8);
+        let first = StreamId(VarInt::from_u32(1));
+        let second = StreamId(VarInt::from_u32(5));
+        streams
+            .receive_stream_frame(first, 0, &b"first"[..], true)
+            .unwrap();
+        assert_eq!(streams.accept_recv_stream(), Some(first));
+        assert!(streams.read_ordered(first, 8).unwrap().fin);
+        assert_eq!(streams.spare.0.len(), 1);
+        assert_eq!(streams, streams.clone());
+        assert_eq!(streams.take_connection_release(), 5);
+
+        streams.set_max_recv_buffered_stream_data(2);
+        assert!(
+            streams
+                .receive_stream_frame(second, 0, &b"too long"[..], true)
+                .is_err()
+        );
+        assert!(streams.recv_stream(second).is_none());
+        assert_eq!(streams.accept_recv_stream(), None);
+        assert_eq!(streams.take_connection_release(), 0);
+        streams
+            .receive_stream_frame(second, 0, &b"ok"[..], true)
+            .unwrap();
+        assert_eq!(streams.accept_recv_stream(), Some(second));
+        let chunk = streams.read_ordered(second, 8).unwrap();
+        assert_eq!(chunk.bytes, &b"ok"[..]);
+        assert!(chunk.fin);
+        assert_eq!(streams.take_connection_release(), 2);
     }
 
     #[test]

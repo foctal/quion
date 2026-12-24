@@ -104,6 +104,7 @@ pub struct TransportConfig {
     /// Maximum queued stream send data across all streams in one connection.
     pub max_send_buffered_stream_data: usize,
     /// Maximum metadata entries per stream direction, including terminal ranges.
+    /// Also limits receive reassembly slots independently across all streams.
     pub max_stream_metadata_entries: usize,
     /// Maximum received stream data buffered per stream before the
     /// application reads it.

@@ -34,6 +34,7 @@ pub struct CongestionController {
     pacing_capacity: u64,
     pacing_tokens: u64,
     pacing_updated_at: Option<Instant>,
+    recovery_start: Option<Instant>,
     cubic_epoch_start: Option<Instant>,
     cubic_origin: u64,
     cubic_last_max: u64,
@@ -73,6 +74,7 @@ impl CongestionController {
             pacing_capacity,
             pacing_tokens: pacing_capacity,
             pacing_updated_at: None,
+            recovery_start: None,
             cubic_epoch_start: None,
             cubic_origin: initial_window,
             cubic_last_max: initial_window,
@@ -154,6 +156,19 @@ impl CongestionController {
             #[cfg(feature = "unstable-bbr3")]
             CongestionAlgorithm::Bbr3 => unreachable!("BBR ACKs are handled before slow start"),
         }
+    }
+
+    // RFC 9002, Appendix B.5-B.8. The send time identifies the flight,
+    // even if its losses and ECN marks arrive in separate ACKs.
+    pub(crate) fn on_congestion_event(&mut self, sent_at: Instant, now: Instant) {
+        if self.recovery_start.is_none_or(|start| sent_at > start) {
+            self.recovery_start = Some(now);
+            self.on_packets_lost(0);
+        }
+    }
+
+    pub(crate) fn recovery_start(&self) -> Option<Instant> {
+        self.recovery_start
     }
 
     pub fn on_packets_lost(&mut self, bytes: u64) {
@@ -241,9 +256,13 @@ impl CongestionController {
         self.next_send_at(now)
     }
 
+    pub(crate) fn pacing_blocked(&self) -> bool {
+        self.pacing_tokens < self.max_datagram_size.min(self.stats.congestion_window)
+    }
+
     pub fn next_send_at(&self, now: Instant) -> Option<Instant> {
         let required = self.max_datagram_size.min(self.stats.congestion_window);
-        if self.pacing_tokens >= required {
+        if !self.pacing_blocked() {
             return None;
         }
         let missing = required.saturating_sub(self.pacing_tokens);
