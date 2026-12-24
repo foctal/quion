@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.0
+
+- Add `PacketIo`, `Endpoint::client_from_io`, and `Endpoint::server_from_io`
+  for applications that dispatch QUIC datagrams through an existing transport.
+- Bound receive fragments and sparse delivery history across streams. Allow
+  sans-I/O drivers to share a reassembly budget across connections with
+  `Connection::attach_reassembly_budget`.
+- Retire missing ACK-only packets without counting them as losses. Avoid
+  repeated congestion window reductions for loss and ECN feedback in the
+  same recovery period.
+- Reduce allocations during handshakes and packet processing. Limit transmit
+  work per driver turn and release waiter locks before waking tasks.
+- Preserve Linux GRO segment boundaries and support batched Windows UDP
+  segmentation with fallback to individual sends when a batch is rejected.
+- Correct reallocation accounting in the Quinn comparison benchmark and add
+  [isolated comparison runs](docs/performance.md#isolated-comparisons).
+
+**Upgrading from 0.3.x** — Update direct Quion dependencies to `0.4`.
+Review `set_max_stream_metadata_entries` and `set_max_endpoint_memory_bytes`
+for workloads with highly fragmented or unordered reads. Reassembly slots
+now count against these limits. Exceeding a limit can close the connection
+even when buffered payload bytes are low. See the [API guide](docs/api.md).
+
 ## 0.3.1
 
 - Fix client handshakes that require a TLS HelloRetryRequest, including AWS-LC
