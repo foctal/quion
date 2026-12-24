@@ -20,14 +20,38 @@ and stop any other readers first. The endpoint sets the socket to nonblocking
 mode. Client TLS configuration and server driver startup use the same APIs as
 address-bound endpoints.
 
+For a dispatcher that must keep reading the socket, implement `PacketIo`
+and pass an `Arc` to `Endpoint::client_from_io` or `Endpoint::server_from_io`.
+Use one endpoint per nominated peer. Keep the dispatcher alive, enforce
+address and consent checks on every send, remove non-QUIC traffic and
+bound the receive queue outside the endpoint's own memory budget.
+`try_recv` returns a complete datagram with its source or `None` when empty.
+`poll_readable` must remain ready until the packet is consumed and must
+wake the runtime on terminal failure. Readiness waits can be cancelled.
+Return an error when the path is revoked. A terminal receive error aborts
+outstanding connections. Native socket tuning, ECN, interface discovery,
+GSO and GRO are unavailable on an external path. See the
+[in-memory endpoint test](../quion/tests/packet_io.rs) for both roles.
+
+On Windows the `gso` feature enables per-message UDP segmentation when
+the native socket supports it. The batch sender can combine up to 16
+equal-length datagrams with matching addresses, ECN and pacing metadata.
+It reuses contiguous storage owned by the batch. If another sender is
+using that storage, it sends individual datagrams without waiting.
+It retries a rejected group as individual datagrams and reports the
+successful prefix on backpressure. Explicitly segmented sends require
+native support. Use `UdpSocket::gso_supported` to check the socket.
+
 Internet-facing servers should size admission and memory controls through
 `TransportConfig`. In particular,
 `set_max_tracked_endpoint_paths` bounds retained anti-amplification state for
 remote addresses and evicts the least recently used entry at capacity.
-`set_max_endpoint_memory_bytes` applies one retained-payload ceiling across
+`set_max_endpoint_memory_bytes` applies one shared memory ceiling across
 pending handshakes, active connection protocol state, application STREAM and
 DATAGRAM writes, and routed UDP input. `Endpoint::diagnostics()` reports path
-limits together with reserved, maximum, and available shared payload bytes.
+limits together with reserved, maximum, and available shared bytes. The
+reservation includes an estimated 128 bytes per receive reassembly slot in
+addition to payload and other tracked costs. It does not measure heap usage.
 
 ## TLS Configuration
 
@@ -299,8 +323,17 @@ send/receive direction. Receive entries include active states, local stream
 registrations, and closed-stream ranges; send entries include active states
 and closed ranges. Sparse lifetime history consumes entries even after payload
 is released. Exhaustion rejects new state instead of allocating without bound.
-This is an entry-count limit, not exact heap-byte accounting; endpoint payload
-statistics do not include every metadata allocation.
+
+The same setting independently limits receive reassembly slots across all
+streams on a connection. Each stream also has a hard limit of 16,384 slots,
+including standalone `RecvAssembler` users. Each new fragment reserves a slot
+before admission. Partial reads can share a slot with the remaining tail.
+Unordered reads retain credit for sparse delivery history until ranges merge
+or retire. Duplicate bytes need no new slots. Exhaustion returns
+`CodecError::BufferLimitExceeded` and can terminate a connection, including
+a legitimate transfer with excessive fragmentation. Quion endpoints share
+the estimate above across connections. Standalone protocol drivers can use
+`Connection::attach_reassembly_budget` to enforce a shared ceiling.
 
 Servers authenticate and validate candidate client addresses for NAT rebinding
 even under the default `disable_active_migration` policy. Clients continue to

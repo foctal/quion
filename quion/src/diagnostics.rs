@@ -29,7 +29,8 @@ impl ConnectionMemoryDiagnostics {
 /// Payload-oriented memory retained by an endpoint and its connections.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EndpointMemoryDiagnostics {
-    /// Payload bytes currently reserved against the enforced shared budget.
+    /// Bytes reserved against the shared budget, including the estimated
+    /// cost of receive reassembly metadata.
     pub reserved_payload_bytes: usize,
     /// Configured shared endpoint payload-memory ceiling.
     pub max_payload_bytes: usize,

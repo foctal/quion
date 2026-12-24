@@ -263,10 +263,20 @@ impl PartialOrd for EndpointDriverDeadline {
     any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
 ))]
 #[derive(Debug, Default)]
+struct DriverSchedule {
+    ready: bool,
+    generation: u64,
+    deadline: Option<web_time::Instant>,
+}
+
+#[cfg(all(
+    feature = "runtime-tokio",
+    any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+))]
+#[derive(Debug, Default)]
 struct EndpointDriverScheduleState {
     ready: VecDeque<u64>,
-    ready_set: BTreeSet<u64>,
-    deadlines: BTreeMap<u64, (u64, Option<web_time::Instant>)>,
+    drivers: BTreeMap<u64, DriverSchedule>,
     deadline_heap: std::collections::BinaryHeap<EndpointDriverDeadline>,
 }
 
@@ -292,12 +302,9 @@ struct ReadyDriverBatch {
     feature = "runtime-tokio",
     any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
 ))]
-impl IntoIterator for ReadyDriverBatch {
-    type Item = u64;
-    type IntoIter = std::iter::Take<std::array::IntoIter<u64, MAX_READY_DRIVERS_PER_TICK>>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.ids.into_iter().take(self.len)
+impl ReadyDriverBatch {
+    fn as_slice(&self) -> &[u64] {
+        &self.ids[..self.len]
     }
 }
 
@@ -311,8 +318,9 @@ impl EndpointDriverScheduler {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.deadlines.entry(driver_id).or_insert((0, None));
-        if state.ready_set.insert(driver_id) {
+        let driver = state.drivers.entry(driver_id).or_default();
+        if !driver.ready {
+            driver.ready = true;
             state.ready.push_back(driver_id);
         }
     }
@@ -322,11 +330,13 @@ impl EndpointDriverScheduler {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let generation = state
-            .deadlines
-            .get(&driver_id)
-            .map_or(1, |(generation, _)| generation.wrapping_add(1));
-        state.deadlines.insert(driver_id, (generation, deadline));
+        let driver = state.drivers.entry(driver_id).or_default();
+        if driver.deadline == deadline {
+            return;
+        }
+        driver.generation = driver.generation.wrapping_add(1);
+        driver.deadline = deadline;
+        let generation = driver.generation;
         if let Some(at) = deadline {
             state.deadline_heap.push(EndpointDriverDeadline {
                 at,
@@ -342,15 +352,14 @@ impl EndpointDriverScheduler {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.deadlines.remove(&driver_id);
-        state.ready_set.remove(&driver_id);
+        state.drivers.remove(&driver_id);
     }
 
     fn contains(&self, driver_id: u64) -> bool {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .deadlines
+            .drivers
             .contains_key(&driver_id)
     }
 
@@ -358,7 +367,7 @@ impl EndpointDriverScheduler {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .deadlines
+            .drivers
             .len()
     }
 
@@ -389,7 +398,9 @@ impl EndpointDriverScheduler {
             let Some(driver_id) = state.ready.pop_front() else {
                 break;
             };
-            if state.ready_set.remove(&driver_id) && state.deadlines.contains_key(&driver_id) {
+            if let Some(driver) = state.drivers.get_mut(&driver_id)
+                && std::mem::take(&mut driver.ready)
+            {
                 ready.ids[ready.len] = driver_id;
                 ready.len += 1;
             }
@@ -414,20 +425,28 @@ impl EndpointDriverScheduler {
             .is_some_and(|deadline| deadline.at <= now)
         {
             let deadline = state.deadline_heap.pop().expect("peeked deadline");
-            let current = state.deadlines.get(&deadline.driver_id);
-            if current != Some(&(deadline.generation, Some(deadline.at))) {
-                continue;
-            }
-            if state.ready_set.insert(deadline.driver_id) {
-                state.ready.push_back(deadline.driver_id);
+            if let Some(driver) = state.drivers.get_mut(&deadline.driver_id)
+                && driver.generation == deadline.generation
+                && driver.deadline == Some(deadline.at)
+            {
+                // A popped timer can be rearmed at the very same instant,
+                // including when the driver already had a pending wakeup.
+                driver.deadline = None;
+                if !std::mem::replace(&mut driver.ready, true) {
+                    state.ready.push_back(deadline.driver_id);
+                }
             }
         }
     }
 
     fn next_deadline_locked(state: &mut EndpointDriverScheduleState) -> Option<web_time::Instant> {
         while let Some(deadline) = state.deadline_heap.peek().copied() {
-            if state.deadlines.get(&deadline.driver_id)
-                == Some(&(deadline.generation, Some(deadline.at)))
+            if state
+                .drivers
+                .get(&deadline.driver_id)
+                .is_some_and(|driver| {
+                    driver.generation == deadline.generation && driver.deadline == Some(deadline.at)
+                })
             {
                 return Some(deadline.at);
             }
@@ -437,18 +456,18 @@ impl EndpointDriverScheduler {
     }
 
     fn compact_deadlines_if_needed(state: &mut EndpointDriverScheduleState) {
-        let retained_limit = state.deadlines.len().saturating_mul(4).saturating_add(64);
+        let retained_limit = state.drivers.len().saturating_mul(4).saturating_add(64);
         if state.deadline_heap.len() <= retained_limit {
             return;
         }
         state.deadline_heap = state
-            .deadlines
+            .drivers
             .iter()
-            .filter_map(|(&driver_id, &(generation, deadline))| {
-                deadline.map(|at| EndpointDriverDeadline {
+            .filter_map(|(&driver_id, driver)| {
+                driver.deadline.map(|at| EndpointDriverDeadline {
                     at,
                     driver_id,
-                    generation,
+                    generation: driver.generation,
                 })
             })
             .collect();
@@ -460,14 +479,19 @@ impl EndpointDriverScheduler {
     any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
 ))]
 impl crate::connection::EndpointDriverWakeup for EndpointDriverScheduler {
-    fn wake_driver(&self, driver_id: u64) {
+    fn wake_driver(&self, driver_id: u64) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.deadlines.contains_key(&driver_id) && state.ready_set.insert(driver_id) {
-            state.ready.push_back(driver_id);
+        let Some(driver) = state.drivers.get_mut(&driver_id) else {
+            return false;
+        };
+        if std::mem::replace(&mut driver.ready, true) {
+            return false;
         }
+        state.ready.push_back(driver_id);
+        true
     }
 }
 
@@ -550,6 +574,10 @@ impl core::fmt::Debug for Endpoint {
     }
 }
 
+fn bind_error(quion_udp::UdpError::Io(error): quion_udp::UdpError) -> crate::EndpointError {
+    crate::EndpointError::Bind { kind: error.kind() }
+}
+
 impl Endpoint {
     #[cfg(all(
         feature = "runtime-tokio",
@@ -592,6 +620,23 @@ impl Endpoint {
         config: crate::config::EndpointConfig,
         socket: std::net::UdpSocket,
     ) -> Result<Self, crate::EndpointError> {
+        Self::client_on(config, UdpSocket::from_std(socket).map_err(bind_error)?)
+    }
+
+    /// Creates a client endpoint on a caller-managed packet path.
+    /// The dispatcher must remain active throughout the connection lifetime.
+    /// Use a dedicated endpoint for a path restricted to one peer.
+    pub fn client_from_io(
+        config: crate::config::EndpointConfig,
+        io: Arc<dyn quion_udp::PacketIo>,
+    ) -> Result<Self, crate::EndpointError> {
+        Self::client_on(config, UdpSocket::from_io(io).map_err(bind_error)?)
+    }
+
+    fn client_on(
+        config: crate::config::EndpointConfig,
+        socket: UdpSocket,
+    ) -> Result<Self, crate::EndpointError> {
         let transport = config.transport;
         Self::new(
             socket,
@@ -623,6 +668,26 @@ impl Endpoint {
         server_config: ServerConfig,
         socket: std::net::UdpSocket,
     ) -> Result<Self, crate::EndpointError> {
+        Self::server_on(
+            server_config,
+            UdpSocket::from_std(socket).map_err(bind_error)?,
+        )
+    }
+
+    /// Creates a server endpoint on a caller-managed packet path.
+    /// The dispatcher must remain active throughout the connection lifetime.
+    /// Use a dedicated endpoint for a path restricted to one peer.
+    pub fn server_from_io(
+        server_config: ServerConfig,
+        io: Arc<dyn quion_udp::PacketIo>,
+    ) -> Result<Self, crate::EndpointError> {
+        Self::server_on(server_config, UdpSocket::from_io(io).map_err(bind_error)?)
+    }
+
+    fn server_on(
+        server_config: ServerConfig,
+        socket: UdpSocket,
+    ) -> Result<Self, crate::EndpointError> {
         let server_qlog_handler = server_config.transport.qlog_handler();
         #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
         let server_max_buffered_qlog_events = server_config.transport.max_buffered_qlog_events();
@@ -645,7 +710,7 @@ impl Endpoint {
     }
 
     fn new(
-        socket: std::net::UdpSocket,
+        socket: UdpSocket,
         transport_config: quion_proto::config::TransportConfig,
         server_connection_limits: ServerConnectionLimits,
         max_tracked_endpoint_paths: usize,
@@ -655,12 +720,8 @@ impl Endpoint {
         #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
         default_server_config: Option<Arc<rustls::ServerConfig>>,
     ) -> Result<Self, crate::EndpointError> {
-        let socket = UdpSocket::from_std(socket).map_err(|error| {
-            let quion_udp::UdpError::Io(error) = error;
-            crate::EndpointError::Bind { kind: error.kind() }
-        })?;
         #[cfg(windows)]
-        {
+        if socket.packet_io().is_none() {
             // Winsock's small default can drop a congestion window while the
             // receive task is descheduled, even over loopback. Keep existing
             // larger buffers and let callers tune this per endpoint afterward.
@@ -1300,10 +1361,42 @@ impl Endpoint {
         feature = "runtime-tokio",
         any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
     ))]
+    fn receive_runtime_batch(
+        &self,
+        socket: Option<&tokio::net::UdpSocket>,
+        batch: &mut quion_udp::BatchRecv,
+        count: usize,
+        size: usize,
+    ) -> quion_udp::Result<usize> {
+        let mut receive = || {
+            self.refill_receive_batch_from_routed_pool(batch, count);
+            self.socket.recv_batch(batch, count, size)
+        };
+        let Some(socket) = socket else {
+            return receive();
+        };
+        // Clear only the readiness generation observed before the syscall.
+        // A concurrent arrival remains visible on the next poll.
+        match socket.try_io(tokio::io::Interest::READABLE, || match receive() {
+            Ok(0) => Err(std::io::ErrorKind::WouldBlock.into()),
+            Ok(count) => Ok(count),
+            Err(quion_udp::UdpError::Io(e)) => Err(e),
+        }) {
+            Ok(count) => Ok(count),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(0),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    #[cfg(all(
+        feature = "runtime-tokio",
+        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+    ))]
     fn poll_server_udp_batch_once(
         &self,
         config: Arc<rustls::ServerConfig>,
         transport_config: &quion_proto::config::TransportConfig,
+        runtime_socket: Option<&tokio::net::UdpSocket>,
         recv_batch: &mut quion_udp::BatchRecv,
         recv_buffer: &mut [u8],
         max_work: usize,
@@ -1313,23 +1406,18 @@ impl Endpoint {
             .mtu_discovery
             .as_ref()
             .map_or(transport_config.initial_mtu, |config| config.upper_bound());
-        self.refill_receive_batch_from_routed_pool(recv_batch, max_work);
-        self.socket
-            .recv_batch(
-                recv_batch,
-                max_work.clamp(1, MAX_ENDPOINT_RECV_BATCH),
-                recv_buffer
-                    .len()
-                    .min(usize::from(configured_max_udp_payload)),
-            )
-            .map_err(map_udp_error)?;
+        self.receive_runtime_batch(
+            runtime_socket,
+            recv_batch,
+            max_work.clamp(1, MAX_ENDPOINT_RECV_BATCH),
+            recv_buffer
+                .len()
+                .min(usize::from(configured_max_udp_payload)),
+        )
+        .map_err(map_udp_error)?;
         while let Some((datagram, meta)) = recv_batch.pop_front() {
-            let (datagram_progress, reusable) = self.process_server_owned_datagram(
-                config.clone(),
-                transport_config,
-                meta,
-                datagram,
-            )?;
+            let (datagram_progress, reusable) =
+                self.process_server_owned_datagram(&config, transport_config, meta, datagram)?;
             progress.merge(datagram_progress);
             if let Some(datagram) = reusable {
                 recv_batch.recycle(datagram);
@@ -1346,19 +1434,23 @@ impl Endpoint {
     ))]
     fn process_server_owned_datagram(
         &self,
-        config: Arc<rustls::ServerConfig>,
+        config: &Arc<rustls::ServerConfig>,
         transport_config: &quion_proto::config::TransportConfig,
         meta: quion_udp::RecvMeta,
         mut datagram: Vec<u8>,
     ) -> Result<(EndpointServerProgress, Option<Vec<u8>>), ConnectionError> {
-        let (ranges, trailing_parse_error) = coalesced_packet_ranges(&datagram[..meta.len], 0);
-        if !trailing_parse_error && ranges.len() == 1 && ranges[0] == (0, meta.len) {
-            self.record_server_datagram_received(meta.remote, meta.len);
+        // A short header consumes the remainder of the UDP datagram.
+        // CID lookup and authenticated packet opening still validate it.
+        let packet = &datagram[..meta.len];
+        if packet.first().is_some_and(|first| first & 0x80 == 0)
+            || coalesced_packet_len(packet, 0) == Ok(meta.len)
+        {
             let disposition = self.classify_server_datagram(
                 config,
                 transport_config,
                 &meta,
                 &mut datagram[..meta.len],
+                true,
             )?;
             if let ServerDatagramDisposition::Route(connection) = disposition {
                 self.increment_packets_received(1);
@@ -1392,7 +1484,7 @@ impl Endpoint {
         }
 
         let progress =
-            self.process_server_datagram(config, transport_config, meta, &mut datagram)?;
+            self.process_server_datagram(config.clone(), transport_config, meta, &mut datagram)?;
         Ok((progress, Some(datagram)))
     }
 
@@ -1417,7 +1509,7 @@ impl Endpoint {
         for (start, end) in ranges {
             let packet = &mut recv_buffer[start..end];
             let disposition =
-                self.classify_server_datagram(config.clone(), transport_config, &meta, packet)?;
+                self.classify_server_datagram(&config, transport_config, &meta, packet, false)?;
             self.process_server_disposition(disposition, &meta, packet, &mut progress)?;
         }
         if trailing_parse_error {
@@ -1823,7 +1915,6 @@ impl Endpoint {
         }
         self.increment_packets_sent(1);
         connection.record_path_sent_batch(transmit.destination, 1, transmit.contents.len());
-        connection.record_activity(now);
         Ok((1, None))
     }
 
@@ -1892,7 +1983,7 @@ impl Endpoint {
     fn poll_client_crypto_udp_once(
         &self,
         route_cid: &quion_proto::cid::ConnectionId,
-        recv_buffer: &mut [u8],
+        recv_buffer: &mut Vec<u8>,
     ) -> Result<EndpointConnectReceiveProgress, ConnectionError> {
         if let Some(progress) = self.poll_client_crypto_queued_once(route_cid)? {
             self.increment_dropped_packets(progress.dropped_packets as u64);
@@ -1902,6 +1993,7 @@ impl Endpoint {
         if self.client_endpoint_driver_running.load(Ordering::Acquire) {
             return Ok(EndpointConnectReceiveProgress::default());
         }
+        recv_buffer.resize(MAX_UDP_RECV_BUFFER_SIZE, 0);
         if !self.poll_client_runtime_route_once(route_cid, recv_buffer)? {
             return Ok(EndpointConnectReceiveProgress::default());
         }
@@ -2050,8 +2142,7 @@ impl Endpoint {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.remove_closed_connections();
-            if let Some(connection) = state.route_short_connection(packet) {
+            if let Some(connection) = state.route_live_short_connection(packet) {
                 if direct_connection.is_some_and(|direct| direct.is_same_connection(&connection)) {
                     return Ok(false);
                 }
@@ -2143,10 +2234,9 @@ impl Endpoint {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.remove_closed_connections();
         let packet_len = meta.len.min(packet.len());
         let established_connection = state
-            .route_short_connection(&packet[..packet_len])
+            .route_live_short_connection(&packet[..packet_len])
             .or_else(|| state.connection_matching_stateless_reset(&packet[..packet_len]));
         if let Some(connection) = established_connection {
             drop(state);
@@ -2267,24 +2357,17 @@ impl Endpoint {
         server_addr: SocketAddr,
         response_packets: Vec<CryptoFlightPacket>,
     ) -> Result<Vec<CryptoFlightPacket>, ConnectionError> {
-        let mut sent = Vec::new();
-        for datagram in coalesce_crypto_flight_packets(response_packets) {
-            self.socket
-                .send(&quion_udp::Transmit {
-                    destination: server_addr,
-                    source: Some(self.local_addr),
-                    // ECN validation starts with protected application traffic;
-                    // crypto ACK processing does not carry ECN feedback.
-                    ecn: None,
-                    contents: datagram.contents,
-                    segment_size: None,
-                    send_at: None,
-                })
-                .map_err(map_udp_error)?;
-            self.increment_packets_sent(datagram.packets.len() as u64);
-            sent.extend(datagram.packets);
-        }
-        Ok(sent)
+        let result = send_crypto_flight(
+            server_addr,
+            self.local_addr,
+            response_packets,
+            |tx, count| {
+                self.socket.send(tx).map_err(map_udp_error)?;
+                self.increment_packets_sent(count as u64);
+                Ok(true)
+            },
+        )?;
+        Ok(result.sent)
     }
 
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
@@ -2293,31 +2376,13 @@ impl Endpoint {
         remote: SocketAddr,
         response_packets: Vec<CryptoFlightPacket>,
     ) -> Result<CryptoFlightSendResult, ConnectionError> {
-        let mut sent = Vec::new();
-        let mut unsent = Vec::new();
-        let mut datagrams = coalesce_crypto_flight_packets(response_packets).into_iter();
-        while let Some(datagram) = datagrams.next() {
-            let transmit = quion_udp::Transmit {
-                destination: remote,
-                source: Some(self.local_addr),
-                // ECN validation starts with protected application traffic;
-                // crypto ACK processing does not carry ECN feedback.
-                ecn: None,
-                contents: datagram.contents,
-                segment_size: None,
-                send_at: None,
-            };
-            if !self.send_server_budgeted(&transmit)? {
-                unsent.extend(datagram.packets);
-                for pending in datagrams {
-                    unsent.extend(pending.packets);
-                }
-                break;
+        send_crypto_flight(remote, self.local_addr, response_packets, |tx, count| {
+            if !self.send_server_budgeted(tx)? {
+                return Ok(false);
             }
-            self.increment_packets_sent(datagram.packets.len() as u64);
-            sent.extend(datagram.packets);
-        }
-        Ok(CryptoFlightSendResult { sent, unsent })
+            self.increment_packets_sent(count as u64);
+            Ok(true)
+        })
     }
 
     #[cfg(all(test, any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")))]
@@ -2625,18 +2690,24 @@ impl Endpoint {
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn classify_server_datagram(
         &self,
-        config: Arc<rustls::ServerConfig>,
+        config: &Arc<rustls::ServerConfig>,
         transport_config: &quion_proto::config::TransportConfig,
         meta: &quion_udp::RecvMeta,
         packet: &mut [u8],
+        record_datagram: bool,
     ) -> Result<ServerDatagramDisposition, ConnectionError> {
         {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.remove_closed_connections();
-            if let Some(connection) = state.route_short_connection(packet) {
+            if record_datagram {
+                state
+                    .proto_endpoint
+                    .path(meta.remote)
+                    .record_received(meta.len as u64);
+            }
+            if let Some(connection) = state.route_live_short_connection(packet) {
                 return Ok(ServerDatagramDisposition::Route(connection));
             }
             if let Some(connection) = state.connection_matching_stateless_reset(packet) {
@@ -2724,7 +2795,7 @@ impl Endpoint {
                             return Ok(ServerDatagramDisposition::Drop);
                         };
                         let mut connection = ServerInitialConnection::new(
-                            config,
+                            config.clone(),
                             transport_config,
                             ServerInitialQlog::new(
                                 self.server_qlog_handler.clone(),
@@ -2738,7 +2809,7 @@ impl Endpoint {
                                 &header.dst_cid,
                             )),
                         )?;
-                        connection.attach_endpoint_memory_reservation(reservation);
+                        connection.attach_endpoint_memory_reservation(reservation)?;
                         Ok(ServerDatagramDisposition::Initial(connection))
                     }
                     quion_proto::endpoint::Admission::RetryRequired { packet } => {
@@ -2833,7 +2904,7 @@ impl Endpoint {
                             &route_cid,
                         )),
                     )?;
-                    connection.attach_endpoint_memory_reservation(reservation);
+                    connection.attach_endpoint_memory_reservation(reservation)?;
                     entry.insert(connection)
                 }
             };
@@ -3711,7 +3782,7 @@ impl Endpoint {
                     result = endpoint.poll_driver_batch_and_wait(&connection, &mut driver, runtime_socket.as_ref(), &mut recv_buffer) => {
                         let made_progress = result?;
                         if work_limiter.record(made_progress) {
-                            crate::Runtime::yield_now(&crate::TokioRuntime).await;
+                            tokio::task::yield_now().await;
                         }
                     }
                 }
@@ -3743,7 +3814,12 @@ impl Endpoint {
             endpoint
                 .client_endpoint_driver_running
                 .store(false, Ordering::Release);
+            endpoint.runtime_notify.notify_waiters();
             if let Err(error) = result {
+                // A closed dispatcher can no longer service any connection.
+                if endpoint.socket.packet_io().is_some() {
+                    endpoint.abort();
+                }
                 debug!(?error, "client endpoint UDP driver stopped with an error");
             }
         });
@@ -3762,15 +3838,15 @@ impl Endpoint {
             if self.runtime_shutdown_ready() {
                 return Ok(());
             }
-            let made_progress = self
-                .poll_client_endpoint_udp_once_and_wait(
+            let made_progress = work_limiter
+                .track(self.poll_client_endpoint_udp_once_and_wait(
                     runtime_socket.as_ref(),
                     &mut recv_batch,
                     &mut recv_buffer,
-                )
+                ))
                 .await?;
             if work_limiter.record(made_progress) {
-                crate::Runtime::yield_now(&crate::TokioRuntime).await;
+                tokio::task::yield_now().await;
             }
         }
     }
@@ -3805,16 +3881,22 @@ impl Endpoint {
                     }
                     tokio::select! {
                         _ = &mut stop_rx => return Ok(()),
-                        result = endpoint.poll_server_udp_once_and_wait(
+                        result = work_limiter.track(endpoint.poll_server_udp_once_and_wait(
                             config.clone(),
                             &transport_config,
                             runtime_socket.as_ref(),
                             &mut recv_batch,
                             &mut recv_buffer,
-                        ) => {
-                            let made_progress = result?;
+                        )) => {
+                            let made_progress = result.inspect_err(|_| {
+                                // Loss of an external dispatcher revokes the
+                                // entire path, including outstanding accepts.
+                                if endpoint.socket.packet_io().is_some() {
+                                    endpoint.abort();
+                                }
+                            })?;
                             if work_limiter.record(made_progress) {
-                                crate::Runtime::yield_now(&crate::TokioRuntime).await;
+                                tokio::task::yield_now().await;
                             }
                         }
                     }
@@ -3854,7 +3936,7 @@ impl Endpoint {
         driver: &mut ProtectedOneRttUdpDriver,
         recv_buffer: &mut [u8],
     ) -> Result<EndpointDriverProgress, ConnectionError> {
-        self.poll_protected_one_rtt_udp_inner(connection, driver, recv_buffer, true, true, 1)
+        self.poll_protected_one_rtt_udp_inner(connection, driver, recv_buffer, 0, true, 1)
     }
 
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
@@ -3863,7 +3945,7 @@ impl Endpoint {
         connection: &Connection,
         driver: &mut ProtectedOneRttUdpDriver,
         recv_buffer: &mut [u8],
-        check_due_timeout: bool,
+        iteration: usize,
         report_timeout_deadline: bool,
         max_transmit_batch: usize,
     ) -> Result<EndpointDriverProgress, ConnectionError> {
@@ -3878,7 +3960,7 @@ impl Endpoint {
         let now = web_time::Instant::now();
         driver.retire_previous_key_if_due(now);
 
-        if check_due_timeout
+        if iteration == 0
             && connection
                 .next_timeout()
                 .is_some_and(|timeout| timeout <= now)
@@ -3887,7 +3969,68 @@ impl Endpoint {
             progress.timeouts_processed = 1;
         }
 
-        if driver.pending_transmits.is_empty()
+        // Skip idle sender polls while processing queued packets.
+        let mut poll_transmit = true;
+        if let Some(datagram) = connection.pop_routed_datagram() {
+            let key_phase_before = driver.keys.current_one_rtt_key_phase();
+            let sent_in_phase_before = driver.one_rtt_packets_sent_with_current_key;
+            let key_update_permitted = sent_in_phase_before > 0 && !driver.peer_update_ack_pending;
+            let meta = datagram.meta.clone();
+            let owner = PooledRoutedDatagram {
+                datagram: Some(datagram),
+                pool: self.routed_datagram_buffer_pool.clone(),
+            };
+            let receive_state = connection.recv_protected_one_rtt_udp_owned(
+                driver.tls_session.as_mut(),
+                &mut driver.keys,
+                owner,
+                driver.expected_dst_cid_len,
+                quion_proto::connection::OneRttReceiveContext {
+                    largest_received: driver.largest_received,
+                    key_update_permitted,
+                },
+                &meta,
+            )?;
+            if let Some(receive_state) = receive_state {
+                // Group contiguous GRO segments and final STREAM frames
+                // already queued by the endpoint. Deliver each frame immediately.
+                // Flush at least every 32 packets and on the last work slot.
+                // Never wait for a future receive to complete a batch.
+                let batch_payload = receive_state.batch_payload
+                    && iteration + 1 < max_transmit_batch
+                    && !(iteration + 1).is_multiple_of(MAX_ENDPOINT_RECV_BATCH)
+                    && progress.timeouts_processed == 0
+                    && driver
+                        .largest_received
+                        .is_some_and(|last| receive_state.largest_received == last.checked_add(1))
+                    && !driver.peer_update_ack_pending
+                    && driver.keys.current_one_rtt_key_phase() == key_phase_before;
+                poll_transmit = (receive_state.pending_transmit && !batch_payload)
+                    || report_timeout_deadline
+                    || !driver.routed_only
+                    || connection.routed_datagram_len() == 0;
+                driver.largest_received = receive_state.largest_received;
+                if driver.validate_and_reset_after_peer_key_update(
+                    key_phase_before,
+                    sent_in_phase_before,
+                )? {
+                    driver.note_key_phase_started(driver.builder.next_one_rtt_packet_number());
+                }
+                driver.note_new_phase_packet_received(now, receive_state.key_retirement_duration);
+                driver.confirm_key_phase_if_acked(receive_state.largest_acked);
+            }
+            if let Some(peer_connection_id) = connection.take_active_peer_connection_id_update() {
+                driver
+                    .builder
+                    .set_destination_connection_id(peer_connection_id);
+            }
+            self.retire_connection_routes(connection);
+            progress.received_packets += 1;
+            trace!("processed routed one-rtt datagram");
+        }
+
+        if poll_transmit
+            && driver.pending_transmits.is_empty()
             && driver
                 .keys
                 .get(quion_proto::crypto::EncryptionLevel::OneRtt)
@@ -3899,6 +4042,9 @@ impl Endpoint {
                 driver.note_key_phase_started(next_packet_number);
                 progress.key_updates_initiated = 1;
             }
+            // A newly generated batch always uses the current phase. Never
+            // append to an earlier batch, including after a partial write.
+            driver.pending_previous_phase = false;
             let max_transmits = driver.protected_transmit_batch_limit(max_transmit_batch);
             connection.poll_protected_one_rtt_udp_transmit_batch_with_metadata(
                 &mut driver.builder,
@@ -3922,6 +4068,17 @@ impl Endpoint {
                 );
         }
 
+        // Packet protection may have consumed the entire pacing interval.
+        // Check the clock again before deferring a newly built batch.
+        let now = if driver
+            .pending_transmits
+            .back()
+            .is_some_and(|p| p.transmit.send_at.is_some())
+        {
+            web_time::Instant::now()
+        } else {
+            now
+        };
         while driver.pending_transmits.front().is_some_and(|pending| {
             pending
                 .transmit
@@ -3935,7 +4092,9 @@ impl Endpoint {
             #[cfg(all(target_os = "linux", feature = "gso"))]
             let mut pending = pending;
             #[cfg(all(target_os = "linux", feature = "gso"))]
-            driver.coalesce_gso_transmits(&mut pending, now);
+            if self.socket.gso_supported() {
+                driver.coalesce_gso_transmits(&mut pending, now);
+            }
             driver.pending_batch_ack_metadata.push(pending.contains_ack);
             driver.send_batch.push(pending.transmit);
         }
@@ -4007,50 +4166,8 @@ impl Endpoint {
                     .unwrap_or(now + web_time::Duration::from_millis(1)),
             );
         }
-        if progress.sent_packets != 0 {
-            connection.record_activity(now);
-        }
 
-        if let Some(datagram) = connection.pop_routed_datagram() {
-            let key_phase_before = driver.keys.current_one_rtt_key_phase();
-            let sent_in_phase_before = driver.one_rtt_packets_sent_with_current_key;
-            let key_update_permitted = sent_in_phase_before > 0 && !driver.peer_update_ack_pending;
-            let meta = datagram.meta.clone();
-            let owner = PooledRoutedDatagram {
-                datagram: Some(datagram),
-                pool: self.routed_datagram_buffer_pool.clone(),
-            };
-            let receive_state = connection.recv_protected_one_rtt_udp_owned(
-                driver.tls_session.as_mut(),
-                &mut driver.keys,
-                owner,
-                driver.expected_dst_cid_len,
-                quion_proto::connection::OneRttReceiveContext {
-                    largest_received: driver.largest_received,
-                    key_update_permitted,
-                },
-                &meta,
-            )?;
-            if let Some(receive_state) = receive_state {
-                driver.largest_received = receive_state.largest_received;
-                if driver.validate_and_reset_after_peer_key_update(
-                    key_phase_before,
-                    sent_in_phase_before,
-                )? {
-                    driver.note_key_phase_started(driver.builder.next_one_rtt_packet_number());
-                }
-                driver.note_new_phase_packet_received(now, receive_state.key_retirement_duration);
-                driver.confirm_key_phase_if_acked(receive_state.largest_acked);
-            }
-            if let Some(peer_connection_id) = connection.take_active_peer_connection_id_update() {
-                driver
-                    .builder
-                    .set_destination_connection_id(peer_connection_id);
-            }
-            self.retire_connection_routes(connection);
-            progress.received_packets = 1;
-            trace!("processed routed one-rtt datagram");
-        } else if !driver.routed_only {
+        if progress.received_packets == 0 && !driver.routed_only {
             if max_transmit_batch > 1 {
                 let received = self
                     .socket
@@ -4198,6 +4315,7 @@ impl Endpoint {
             &meta,
         )?;
         if let Some(receive_state) = receive_state {
+            connection.notify_runtime_activity();
             driver.largest_received = receive_state.largest_received;
             if driver
                 .validate_and_reset_after_peer_key_update(key_phase_before, sent_in_phase_before)?
@@ -4308,7 +4426,7 @@ impl Endpoint {
         let (driver_ids, scheduled_deadline) = (drivers.keys().copied().collect::<Vec<_>>(), None);
         aggregate.next_timeout = scheduled_deadline;
 
-        for driver_id in driver_ids {
+        for &driver_id in driver_ids.as_slice() {
             if !drivers.contains_key(&driver_id) {
                 #[cfg(all(
                     feature = "runtime-tokio",
@@ -4328,14 +4446,19 @@ impl Endpoint {
                 if owned.connection.runtime_shutdown_ready() {
                     remove_driver = true;
                 } else {
+                    // A single poll may emit a whole transmit batch. Count
+                    // packets as well as polls so a busy sender returns to
+                    // socket reads and other ready connections promptly.
+                    const SEND_QUANTUM: usize = 4 * MAX_ENDPOINT_RECV_BATCH;
+                    let mut remaining = SEND_QUANTUM;
                     for iteration in 0..max_work_per_driver.max(1) {
                         match self.poll_protected_one_rtt_udp_inner(
                             &owned.connection,
                             &mut owned.driver,
                             recv_buffer,
-                            iteration == 0,
+                            iteration,
                             false,
-                            max_work_per_driver.max(1),
+                            max_work_per_driver.max(1).min(remaining),
                         ) {
                             Ok(progress) => {
                                 aggregate.sent_packets += progress.sent_packets;
@@ -4349,17 +4472,20 @@ impl Endpoint {
                                     next_deadline,
                                     earlier_deadline(progress.next_send_at, progress.next_timeout),
                                 );
-                                let iteration_progress = progress.sent_packets != 0
-                                    || progress.received_packets != 0
-                                    || progress.timeouts_processed != 0;
                                 #[cfg(feature = "runtime-tokio")]
                                 {
-                                    made_progress = iteration_progress;
+                                    made_progress = progress.sent_packets != 0
+                                        || progress.timeouts_processed != 0;
                                 }
-                                if !iteration_progress {
-                                    break;
-                                }
-                                if progress.timeouts_processed != 0 {
+                                // Previously protected packets can cross the
+                                // boundary after socket backpressure.
+                                remaining = remaining.saturating_sub(progress.sent_packets);
+                                if remaining == 0
+                                    || progress.timeouts_processed != 0
+                                    || (progress.sent_packets == 0
+                                        && (progress.received_packets == 0
+                                            || owned.connection.routed_datagram_len() == 0))
+                                {
                                     break;
                                 }
                             }
@@ -4408,13 +4534,12 @@ impl Endpoint {
                     // deadline, even if the protocol still has queued frames.
                     // Pending paced transmits also block further packet generation,
                     // but routed receives can still be processed immediately.
-                    if made_progress
-                        && drivers.get(&driver_id).is_some_and(|owned| {
-                            owned.connection.routed_datagram_len() != 0
-                                || (owned.driver.pending_transmits.is_empty()
-                                    && owned.connection.runtime_has_immediate_work())
-                        })
-                    {
+                    if drivers.get(&driver_id).is_some_and(|owned| {
+                        owned.connection.routed_datagram_len() != 0
+                            || (made_progress
+                                && owned.driver.pending_transmits.is_empty()
+                                && owned.connection.runtime_has_immediate_work())
+                    }) {
                         crate::connection::EndpointDriverWakeup::wake_driver(
                             self.endpoint_driver_scheduler.as_ref(),
                             driver_id,
@@ -4454,7 +4579,7 @@ impl Endpoint {
                 connection,
                 driver,
                 recv_buffer,
-                iteration == 0,
+                iteration,
                 false,
                 self.client_runtime_driver_work_limit(),
             )?;
@@ -4508,10 +4633,9 @@ impl Endpoint {
     ) -> Result<bool, ConnectionError> {
         let (max_work, max_udp_payload) = self.client_runtime_driver_receive_limits();
         let mut drivers = self.take_endpoint_one_rtt_drivers();
-        self.refill_receive_batch_from_routed_pool(recv_batch, max_work);
         let received = match self
-            .socket
-            .recv_batch(
+            .receive_runtime_batch(
+                runtime_socket,
                 recv_batch,
                 max_work.min(MAX_ENDPOINT_RECV_BATCH),
                 recv_buffer.len().min(max_udp_payload),
@@ -4551,19 +4675,16 @@ impl Endpoint {
             || progress.received_packets != 0
             || progress.timeouts_processed != 0;
         let next_wakeup = earlier_deadline(progress.next_send_at, progress.next_timeout);
-        if let Some(wakeup) = next_wakeup {
-            let now = web_time::Instant::now();
-            if wakeup <= now {
-                return Ok(made_progress);
-            }
-            if !made_progress {
-                self.wait_for_server_runtime_activity(runtime_socket, Some(wakeup))
-                    .await;
-                return Ok(false);
-            }
+        // A receive keeps readiness armed until WouldBlock. Return to
+        // the work limiter before another read instead of registering
+        // an endpoint waiter that would immediately complete.
+        if received != 0 {
+            return Ok(true);
         }
-        if !made_progress {
-            self.wait_for_server_runtime_activity(runtime_socket, None)
+        if (!made_progress || runtime_socket.is_some())
+            && next_wakeup.is_none_or(|at| at > web_time::Instant::now())
+        {
+            self.wait_for_server_runtime_activity(runtime_socket, next_wakeup)
                 .await;
         }
         Ok(made_progress)
@@ -4588,6 +4709,7 @@ impl Endpoint {
         let progress = self.poll_server_udp_batch_once(
             config,
             transport_config,
+            runtime_socket,
             recv_batch,
             recv_buffer,
             max_work,
@@ -4602,19 +4724,23 @@ impl Endpoint {
             || progress.one_rtt_packets_sent != 0
             || progress.one_rtt_packets_received != 0
             || progress.one_rtt_timeouts_processed != 0;
-        if let Some(wakeup) = next_wakeup {
-            let now = web_time::Instant::now();
-            if wakeup <= now {
-                return Ok(made_progress);
-            }
-            if !made_progress {
-                self.wait_for_server_runtime_activity(runtime_socket, Some(wakeup))
-                    .await;
-                return Ok(false);
-            }
+        // A single Windows segmented send can fill half a receive
+        // batch. Give readers a chance to recycle those buffers.
+        #[cfg(windows)]
+        if runtime_socket.is_some() && progress.received_packets >= MAX_ENDPOINT_RECV_BATCH / 2 {
+            tokio::task::yield_now().await;
+            return Ok(made_progress);
         }
-        if !made_progress {
-            self.wait_for_server_runtime_activity(runtime_socket, None)
+        // A receive keeps readiness armed until WouldBlock. Return to
+        // the work limiter before another read instead of registering
+        // an endpoint waiter that would immediately complete.
+        if progress.received_packets != 0 {
+            return Ok(true);
+        }
+        if (!made_progress || runtime_socket.is_some())
+            && next_wakeup.is_none_or(|at| at > web_time::Instant::now())
+        {
+            self.wait_for_server_runtime_activity(runtime_socket, next_wakeup)
                 .await;
         }
         Ok(made_progress)
@@ -4642,6 +4768,11 @@ impl Endpoint {
     ) {
         if connection.runtime_has_pending_work() {
             return;
+        }
+        if let Some(io) = self.socket.packet_io() {
+            return self
+                .wait_for_packet_activity(io, connection.wait_for_runtime_activity(wakeup), wakeup)
+                .await;
         }
         if let Some(socket) = runtime_socket {
             clear_runtime_socket_readiness(socket);
@@ -4682,6 +4813,31 @@ impl Endpoint {
         feature = "runtime-tokio",
         any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
     ))]
+    async fn wait_for_packet_activity(
+        &self,
+        io: &dyn quion_udp::PacketIo,
+        notified: impl std::future::Future,
+        deadline: Option<web_time::Instant>,
+    ) {
+        let timer = async {
+            match deadline {
+                Some(at) => {
+                    tokio::time::sleep(at.saturating_duration_since(web_time::Instant::now())).await
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = notified => {}
+            _ = std::future::poll_fn(|cx|io.poll_readable(cx)) => {}
+            _ = timer => {}
+        }
+    }
+
+    #[cfg(all(
+        feature = "runtime-tokio",
+        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+    ))]
     async fn wait_for_server_runtime_activity(
         &self,
         runtime_socket: Option<&tokio::net::UdpSocket>,
@@ -4695,6 +4851,9 @@ impl Endpoint {
         if self.runtime_shutdown_ready() || self.endpoint_driver_scheduler.has_ready() {
             return;
         }
+        if let Some(io) = self.socket.packet_io() {
+            return self.wait_for_packet_activity(io, notified, wakeup).await;
+        }
         let wakeup = if runtime_socket.is_none() {
             earlier_deadline(
                 wakeup,
@@ -4705,29 +4864,42 @@ impl Endpoint {
         };
         match runtime_socket {
             Some(socket) => {
-                let readiness = socket.try_io(tokio::io::Interest::READABLE, || {
-                    self.socket.peek_for_readiness()
-                });
-                if !matches!(readiness, Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock)
-                {
-                    return;
-                }
-                let now = web_time::Instant::now();
-                let Some(wakeup) = wakeup else {
-                    tokio::select! {
-                        _ = &mut notified => {}
-                        _ = socket.readable() => {}
+                // Prefer already queued work to arming and immediately
+                // cancelling a timer. A due timeout is checked on each tick.
+                let mut sleep = std::pin::pin!(async {
+                    if let Some(at) = wakeup {
+                        // A pacing deadline can also come from the shared
+                        // scheduler's heap. Avoid rounding the last few
+                        // microseconds up to an entire timer tick. Each
+                        // yield repolls notifications and socket readiness.
+                        const SHORT_WAIT: Duration = Duration::from_micros(50);
+                        for _ in 0..64 {
+                            let remaining = at.saturating_duration_since(web_time::Instant::now());
+                            if remaining.is_zero() {
+                                return;
+                            }
+                            if remaining > SHORT_WAIT {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                        let now = web_time::Instant::now();
+                        if at > now {
+                            tokio::time::sleep(at.duration_since(now)).await;
+                        }
+                    } else {
+                        std::future::pending::<()>().await;
                     }
-                    return;
-                };
-                if wakeup <= now {
-                    return;
-                }
-                tokio::select! {
-                    _ = &mut notified => {}
-                    _ = socket.readable() => {}
-                    _ = tokio::time::sleep(wakeup.duration_since(now)) => {}
-                }
+                });
+                std::future::poll_fn(|cx| {
+                    if notified.as_mut().poll(cx).is_ready()
+                        || socket.poll_recv_ready(cx).is_ready()
+                    {
+                        return std::task::Poll::Ready(());
+                    }
+                    sleep.as_mut().poll(cx)
+                })
+                .await;
             }
             None => {
                 let Some(wakeup) = wakeup else {
@@ -4759,21 +4931,41 @@ impl Endpoint {
         let notified = self.runtime_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        {
+        let early_writes = {
             let state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state
-                .client_crypto
-                .get(route_cid)
-                .is_none_or(|client| !client.routed_datagrams.is_empty())
-            {
+            let Some(client) = state.client_crypto.get(route_cid) else {
+                return;
+            };
+            if !client.routed_datagrams.is_empty() {
                 return;
             }
+            #[cfg(feature = "zero-rtt")]
+            {
+                client.zero_rtt_attempted
+            }
+            #[cfg(not(feature = "zero-rtt"))]
+            {
+                false
+            }
+        };
+        // The dispatcher broadcasts on packet delivery and exit. Early
+        // application writes use a shared notify_one permit, which another
+        // task may consume, so keep the fallback during 0-RTT.
+        let shared = self.client_endpoint_driver_running.load(Ordering::Acquire);
+        if !shared && let Some(io) = self.socket.packet_io() {
+            return self.wait_for_packet_activity(io, notified, deadline).await;
         }
-        let fallback = web_time::Instant::now() + RUNTIME_IDLE_POLL_FALLBACK;
-        let wakeup = earlier_deadline(deadline, Some(fallback));
+        let wakeup = if shared && !early_writes {
+            deadline
+        } else {
+            earlier_deadline(
+                deadline,
+                Some(web_time::Instant::now() + RUNTIME_IDLE_POLL_FALLBACK),
+            )
+        };
         match runtime_socket {
             Some(socket) => {
                 clear_runtime_socket_readiness(socket);
@@ -4828,8 +5020,10 @@ impl Endpoint {
             server_name,
             "driving client connection establishment"
         );
-        let mut recv_buffer = vec![0; MAX_UDP_RECV_BUFFER_SIZE];
-        let runtime_socket = self.runtime_udp_socket();
+        // The shared endpoint driver normally receives every flight. Only
+        // allocate a fallback buffer and register a second socket if it stops.
+        let mut recv_buffer = Vec::new();
+        let mut runtime_socket = None;
         let deadline = connect_deadline(transport_config);
         let mut work_limiter = RuntimeWorkLimiter::new(MAX_CONSECUTIVE_RUNTIME_PROGRESS);
         loop {
@@ -4871,7 +5065,11 @@ impl Endpoint {
                 );
                 let connecting_runtime_socket =
                     (!self.client_endpoint_driver_running.load(Ordering::Acquire))
-                        .then_some(runtime_socket.as_ref())
+                        .then(|| {
+                            runtime_socket
+                                .get_or_insert_with(|| self.runtime_udp_socket())
+                                .as_ref()
+                        })
                         .flatten();
                 self.wait_for_connect_runtime_activity(
                     route_cid,
@@ -4886,7 +5084,7 @@ impl Endpoint {
                     || timeout_progress.response_packets_sent != 0
                     || timeout_progress.timeouts_processed != 0;
                 if work_limiter.record(made_progress) {
-                    crate::Runtime::yield_now(&crate::TokioRuntime).await;
+                    tokio::task::yield_now().await;
                 }
             }
         }
@@ -4986,6 +5184,7 @@ struct EndpointConnectionRoute {
 struct RuntimeWorkLimiter {
     max_work_per_tick: usize,
     work_this_tick: usize,
+    suspended: bool,
 }
 
 #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
@@ -4994,10 +5193,33 @@ impl RuntimeWorkLimiter {
         Self {
             max_work_per_tick: max_work_per_tick.max(1),
             work_this_tick: 0,
+            suspended: false,
         }
     }
 
+    #[cfg(all(
+        feature = "runtime-tokio",
+        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+    ))]
+    async fn track<F: std::future::Future>(&mut self, future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|cx| {
+            let result = future.as_mut().poll(cx);
+            if result.is_pending() {
+                self.suspended = true;
+            }
+            result
+        })
+        .await
+    }
+
     fn record(&mut self, made_progress: bool) -> bool {
+        // Waiting for socket readiness or application work already yielded
+        // this task. Process the wakeup before relinquishing the worker again.
+        if std::mem::take(&mut self.suspended) {
+            self.work_this_tick = 0;
+            return false;
+        }
         if !made_progress {
             self.work_this_tick = 0;
             // An idle poll can return immediately because of readiness or an
@@ -5339,6 +5561,22 @@ impl EndpointState {
             .keys()
             .map(quion_proto::cid::ConnectionId::len)
             .collect();
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    fn route_live_short_connection(&mut self, packet: &[u8]) -> Option<Connection> {
+        // Established traffic only needs the matched connection. Full
+        // cleanup still runs on misses, admission and driver restoration.
+        let route = self.route_short_connection(packet);
+        if route
+            .as_ref()
+            .is_some_and(|conn| !conn.runtime_shutdown_ready())
+        {
+            return route;
+        }
+        self.remove_closed_connections();
+        // Removing a retired route may expose another CID length.
+        route.and_then(|_| self.route_short_connection(packet))
     }
 
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
@@ -5702,45 +5940,72 @@ impl CryptoFlightPacket {
 }
 
 #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
-#[derive(Debug)]
-struct CryptoFlightDatagram {
-    packets: Vec<CryptoFlightPacket>,
-    contents: Vec<u8>,
-}
-
-#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 #[derive(Debug, Default)]
 struct CryptoFlightSendResult {
     sent: Vec<CryptoFlightPacket>,
     unsent: Vec<CryptoFlightPacket>,
 }
 
-/// Coalesce adjacent long-header crypto packets without exceeding the
-/// conservative initial-path payload limit.  Short-header 1-RTT packets stay
-/// separate: a short-header packet can only terminate a coalesced datagram.
+/// Send adjacent long-header packets together within the initial path
+/// limit. Keep short headers separate and preserve packet boundaries for
+/// recovery and retransmission when the amplification budget runs out.
 #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
-fn coalesce_crypto_flight_packets(packets: Vec<CryptoFlightPacket>) -> Vec<CryptoFlightDatagram> {
-    let mut datagrams: Vec<CryptoFlightDatagram> = Vec::new();
-    for packet in packets {
-        let packet_len = packet.len();
-        if packet.is_long_header()
-            && let Some(datagram) = datagrams.last_mut()
-            && datagram
-                .packets
-                .iter()
-                .all(CryptoFlightPacket::is_long_header)
-            && datagram.contents.len().saturating_add(packet_len) <= MAX_CRYPTO_DATAGRAM_SIZE
-        {
-            datagram.contents.extend_from_slice(&packet.contents);
-            datagram.packets.push(packet);
-            continue;
+fn send_crypto_flight(
+    destination: SocketAddr,
+    source: SocketAddr,
+    mut packets: Vec<CryptoFlightPacket>,
+    mut send: impl FnMut(&quion_udp::Transmit, usize) -> Result<bool, ConnectionError>,
+) -> Result<CryptoFlightSendResult, ConnectionError> {
+    let mut sent = 0;
+    while sent < packets.len() {
+        let mut end = sent + 1;
+        let mut len = packets[sent].len();
+        if packets[sent].is_long_header() {
+            while let Some(next) = packets.get(end) {
+                if !next.is_long_header()
+                    || len.saturating_add(next.len()) > MAX_CRYPTO_DATAGRAM_SIZE
+                {
+                    break;
+                }
+                len += next.len();
+                end += 1;
+            }
         }
-        datagrams.push(CryptoFlightDatagram {
-            contents: packet.contents.clone(),
-            packets: vec![packet],
-        });
+        // The common single-packet datagram can lend its allocation to
+        // the synchronous send. Only a coalesced datagram needs a copy.
+        let single = end == sent + 1;
+        let contents = if single {
+            std::mem::take(&mut packets[sent].contents)
+        } else {
+            let mut contents = Vec::with_capacity(len);
+            for packet in &packets[sent..end] {
+                contents.extend_from_slice(&packet.contents);
+            }
+            contents
+        };
+        let transmit = quion_udp::Transmit {
+            destination,
+            source: Some(source),
+            // ECN validation starts with protected application traffic.
+            ecn: None,
+            contents,
+            segment_size: None,
+            send_at: None,
+        };
+        let accepted = send(&transmit, end - sent)?;
+        if single {
+            packets[sent].contents = transmit.contents;
+        }
+        if !accepted {
+            break;
+        }
+        sent = end;
     }
-    datagrams
+    let unsent = packets.split_off(sent);
+    Ok(CryptoFlightSendResult {
+        sent: packets,
+        unsent,
+    })
 }
 
 #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
@@ -6167,8 +6432,15 @@ impl ServerInitialConnection {
         })
     }
 
-    fn attach_endpoint_memory_reservation(&mut self, reservation: EndpointMemoryReservation) {
+    fn attach_endpoint_memory_reservation(
+        &mut self,
+        reservation: EndpointMemoryReservation,
+    ) -> Result<(), ConnectionError> {
+        if !self.proto.attach_reassembly_budget(reservation.budget()) {
+            return Err(ConnectionError::EndpointMemoryLimitReached);
+        }
         self.endpoint_memory_reservation = Some(reservation);
+        Ok(())
     }
 
     fn is_within_endpoint_memory_reservation(&self) -> bool {
@@ -6224,7 +6496,15 @@ impl ServerInitialConnection {
         {
             return None;
         }
-        let peer_transport_parameters = self.peer_transport_parameters.clone()?;
+        self.peer_transport_parameters.as_ref()?;
+        if !self
+            .proto
+            .attach_reassembly_budget(endpoint_memory_budget.clone())
+        {
+            let _ = self.proto.abort();
+            self.pending_crypto_packets.clear();
+            return None;
+        }
         let connection = Connection::server_with_qlog(
             local,
             self.remote_addr,
@@ -6250,6 +6530,7 @@ impl ServerInitialConnection {
             self.pending_crypto_packets.clear();
             return None;
         }
+        let peer_transport_parameters = self.peer_transport_parameters.take()?;
         connection.install_server_proto(std::mem::take(&mut self.proto));
         apply_session_security_context(&connection, &self.session);
         #[cfg(feature = "zero-rtt")]
@@ -6702,6 +6983,7 @@ pub(crate) struct ProtectedOneRttUdpDriver {
     recv_batch: quion_udp::BatchRecv,
     send_batch: quion_udp::BatchSend,
     pending_batch_ack_metadata: Vec<bool>,
+    pending_previous_phase: bool,
     routed_only: bool,
     tls_session: Option<quion_proto::crypto::rustls::RustlsSession>,
     one_rtt_packets_sent_with_current_key: u64,
@@ -6729,6 +7011,7 @@ impl ProtectedOneRttUdpDriver {
             recv_batch: quion_udp::BatchRecv::default(),
             send_batch: quion_udp::BatchSend::default(),
             pending_batch_ack_metadata: Vec::new(),
+            pending_previous_phase: false,
             routed_only: false,
             tls_session: None,
             one_rtt_packets_sent_with_current_key: 0,
@@ -6752,7 +7035,7 @@ impl ProtectedOneRttUdpDriver {
     ) {
         const MAX_GSO_SEGMENTS: usize = 64;
 
-        if pending.transmit.segment_size.is_some() || pending.transmit.contents.len() < 1_200 {
+        if pending.transmit.segment_size.is_some() || pending.transmit.contents.is_empty() {
             return;
         }
         let segment_size = pending.transmit.contents.len();
@@ -6833,6 +7116,11 @@ impl ProtectedOneRttUdpDriver {
     }
 
     fn record_one_rtt_packet_sent(&mut self, contains_ack: bool) {
+        // A paced or partially sent batch may predate a peer key update.
+        // Its ACK cannot acknowledge a packet received in the new phase.
+        if self.pending_previous_phase {
+            return;
+        }
         self.one_rtt_packets_sent_with_current_key =
             self.one_rtt_packets_sent_with_current_key.saturating_add(1);
         if contains_ack {
@@ -6890,10 +7178,10 @@ impl ProtectedOneRttUdpDriver {
     fn note_new_phase_packet_received(
         &mut self,
         now: web_time::Instant,
-        retirement_duration: std::time::Duration,
+        retirement_duration: Option<std::time::Duration>,
     ) {
         if self.previous_key_discard_at.is_none()
-            && self.keys.has_previous_one_rtt_key()
+            && let Some(retirement_duration) = retirement_duration
             && self
                 .keys
                 .current_one_rtt_phase_first_packet_number()
@@ -6937,6 +7225,7 @@ impl ProtectedOneRttUdpDriver {
                 ));
             }
             self.one_rtt_packets_sent_with_current_key = 0;
+            self.pending_previous_phase = !self.pending_transmits.is_empty();
             self.peer_update_ack_pending = true;
         }
         Ok(peer_updated)
@@ -7157,8 +7446,23 @@ impl Drop for ConnectCompletion {
     }
 }
 
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+#[derive(Default)]
+struct ClientInitialProtection(Option<Arc<quion_proto::crypto::initial::InitialPacketProtector>>);
+
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+impl std::fmt::Debug for ClientInitialProtection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientInitialProtection")
+            .field("installed", &self.0.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 struct ClientCryptoConnection {
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    initial_protection: ClientInitialProtection,
     connection: Connection,
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     local_addr: SocketAddr,
@@ -7330,7 +7634,10 @@ impl Connecting {
         if let Some(state) = self.state.as_mut() {
             state.attempted_version = version;
             #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
-            state.initial_builder.set_version(version);
+            {
+                state.initial_builder.set_version(version);
+                state.initial_protection.0 = None;
+            }
         }
     }
 
@@ -7650,6 +7957,8 @@ impl ClientCryptoConnection {
             peer_initial_source_cid: None,
             #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             initial_transmitted: false,
+            #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+            initial_protection: ClientInitialProtection::default(),
             #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
             initial_send_offset: 0,
             #[cfg(any(test, feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
@@ -7955,18 +8264,29 @@ impl ClientCryptoConnection {
 
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     fn initial_packet_protector(
-        &self,
-    ) -> Result<quion_proto::crypto::initial::InitialPacketProtector, ConnectionError> {
+        &mut self,
+    ) -> Result<Arc<quion_proto::crypto::initial::InitialPacketProtector>, ConnectionError> {
+        if let Some(protector) = &self.initial_protection.0 {
+            return Ok(protector.clone());
+        }
         let initial_keys = quion_proto::crypto::initial::InitialKeys::derive(
             self.attempted_version,
             &self.original_dst_cid,
         )
         .map_err(|error| ConnectionError::TransportError(error.transport_code()))?;
-        quion_proto::crypto::initial::InitialPacketProtector::new(
-            &initial_keys,
-            quion_proto::crypto::Side::Client,
-        )
-        .map_err(|error| ConnectionError::TransportError(error.transport_code()))
+        let protector = Arc::new(
+            quion_proto::crypto::initial::InitialPacketProtector::new(
+                &initial_keys,
+                quion_proto::crypto::Side::Client,
+            )
+            .map_err(|error| ConnectionError::TransportError(error.transport_code()))?,
+        );
+        // ClientHello fragments and the server Initial share this attempt's
+        // version and destination CID. Retry and version changes invalidate it.
+        if !self.initial_discarded {
+            self.initial_protection.0 = Some(protector.clone());
+        }
+        Ok(protector)
     }
 
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
@@ -8024,6 +8344,7 @@ impl ClientCryptoConnection {
         self.last_initial_send_start = 0;
         #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
         {
+            self.initial_protection.0 = None;
             self.connection.with_proto_mut(|proto| {
                 proto.discard_packet_space(quion_proto::crypto::EncryptionLevel::Initial);
                 #[cfg(feature = "zero-rtt")]
@@ -8085,6 +8406,7 @@ impl ClientCryptoConnection {
         if version != quion_proto::packet::QUIC_VERSION_1 || version == self.attempted_version {
             return Err(ConnectionError::VersionMismatch);
         }
+        self.initial_protection.0 = None;
         self.attempted_version = version;
         self.original_dst_cid = self.original_initial_dst_cid.clone();
         self.initial_token.clear();
@@ -8135,7 +8457,7 @@ impl ClientCryptoConnection {
         {
             return None;
         }
-        let peer_transport_parameters = self.peer_transport_parameters.clone()?;
+        self.peer_transport_parameters.as_ref()?;
         let next_one_rtt_packet_number = self
             .initial_builder
             .next_packet_number(quion_proto::crypto::EncryptionLevel::OneRtt)
@@ -8162,7 +8484,8 @@ impl ClientCryptoConnection {
             } else {
                 crate::ZeroRttStatus::NotAttempted
             });
-        self.connection.mark_established(peer_transport_parameters);
+        self.connection
+            .mark_established(self.peer_transport_parameters.take()?);
         for effects in self.pending_one_rtt_effects.drain(..) {
             self.connection.handle_effects(&effects);
         }
@@ -8191,8 +8514,13 @@ impl ClientCryptoConnection {
         transport_config: &quion_proto::config::TransportConfig,
     ) -> Result<Option<quion_udp::Transmit>, ConnectionError> {
         self.initialize_rustls_client(config, server_name, transport_config)?;
-        let crypto_data = self.client_initial_crypto.clone();
-        self.poll_initial_udp_transmit(&crypto_data)
+        if self.initial_transmitted {
+            return Ok(None);
+        }
+        let crypto_data = std::mem::take(&mut self.client_initial_crypto);
+        let transmit = self.poll_initial_udp_transmit(&crypto_data);
+        self.client_initial_crypto = crypto_data;
+        transmit
     }
 
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
@@ -8253,16 +8581,7 @@ impl ClientCryptoConnection {
         }
         self.initial_builder
             .set_initial_token(self.initial_token.clone());
-        let keys = quion_proto::crypto::initial::InitialKeys::derive(
-            self.attempted_version,
-            &self.original_dst_cid,
-        )
-        .map_err(|error| ConnectionError::TransportError(error.transport_code()))?;
-        let protector = quion_proto::crypto::initial::InitialPacketProtector::new(
-            &keys,
-            quion_proto::crypto::Side::Client,
-        )
-        .map_err(|error| ConnectionError::TransportError(error.transport_code()))?;
+        let protector = self.initial_packet_protector()?;
         let capacity = self
             .initial_builder
             .max_payload_len(
@@ -8333,16 +8652,7 @@ impl ClientCryptoConnection {
         if self.initial_discarded {
             return Ok((ClientInitialCryptoProgress::default(), Vec::new()));
         }
-        let initial_keys = quion_proto::crypto::initial::InitialKeys::derive(
-            self.attempted_version,
-            &self.original_dst_cid,
-        )
-        .map_err(|error| ConnectionError::TransportError(error.transport_code()))?;
-        let initial = quion_proto::crypto::initial::InitialPacketProtector::new(
-            &initial_keys,
-            quion_proto::crypto::Side::Client,
-        )
-        .map_err(|error| ConnectionError::TransportError(error.transport_code()))?;
+        let initial = self.initial_packet_protector()?;
         let opened = match quion_proto::crypto::packet::CryptoPacketOpener::open_initial(
             &initial,
             packet,
@@ -8400,16 +8710,7 @@ impl ClientCryptoConnection {
         &mut self,
         packet: &mut [u8],
     ) -> Result<(ClientInitialCryptoProgress, Vec<CryptoFlightPacket>), ConnectionError> {
-        let initial_keys = quion_proto::crypto::initial::InitialKeys::derive(
-            self.attempted_version,
-            &self.original_dst_cid,
-        )
-        .map_err(|error| ConnectionError::TransportError(error.transport_code()))?;
-        let initial = quion_proto::crypto::initial::InitialPacketProtector::new(
-            &initial_keys,
-            quion_proto::crypto::Side::Client,
-        )
-        .map_err(|error| ConnectionError::TransportError(error.transport_code()))?;
+        let initial = self.initial_packet_protector()?;
         let opened = match quion_proto::crypto::packet::CryptoPacketOpener::open_handshake(
             &self.tls_keys,
             packet,
@@ -8496,6 +8797,7 @@ impl ClientCryptoConnection {
         self.connection.with_proto_mut(|proto| {
             proto.discard_packet_space(quion_proto::crypto::EncryptionLevel::Initial);
         });
+        self.initial_protection.0 = None;
         self.initial_discarded = true;
     }
 
@@ -8508,7 +8810,7 @@ impl ClientCryptoConnection {
     fn handle_opened_crypto_packet(
         &mut self,
         opened: quion_proto::crypto::packet::OpenedCryptoPacket,
-        initial: quion_proto::crypto::initial::InitialPacketProtector,
+        initial: Arc<quion_proto::crypto::initial::InitialPacketProtector>,
     ) -> Result<(ClientInitialCryptoProgress, Vec<CryptoFlightPacket>), ConnectionError> {
         let connection = self.connection.clone();
         let session = self
@@ -8576,7 +8878,7 @@ impl ClientCryptoConnection {
         }
         if handshake_completed
             && !self.handshake_runtime_prepared
-            && let Some(peer_transport_parameters) = self.peer_transport_parameters.clone()
+            && let Some(peer_transport_parameters) = self.peer_transport_parameters.as_ref()
         {
             #[cfg(feature = "zero-rtt")]
             let zero_rtt_accepted =
@@ -8594,7 +8896,7 @@ impl ClientCryptoConnection {
             connection.with_proto_mut(|proto| {
                 connection.prepare_proto_for_establishment(
                     proto,
-                    &peer_transport_parameters,
+                    peer_transport_parameters,
                     zero_rtt_accepted,
                 );
             });
@@ -8891,7 +9193,7 @@ mod tests {
         any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
     ))]
     #[test]
-    fn gso_coalescing_requires_matching_full_sized_transmits() {
+    fn gso_coalescing_requires_matching_segment_sizes() {
         use quion_proto::{
             cid::ConnectionId,
             crypto::{packet::FramePacketBuilder, rustls::RustlsKeyStore},
@@ -8966,6 +9268,22 @@ mod tests {
         driver.coalesce_gso_transmits(&mut aggregate, web_time::Instant::now());
         assert_eq!(aggregate.packet_count, 65_507 / 1_400);
         assert_eq!(aggregate.packet_count + driver.pending_transmits.len(), 64);
+
+        driver.pending_transmits.clear();
+        let mut short = segment;
+        short.contents.truncate(512);
+        for _ in 0..2 {
+            driver.pending_transmits.push_back(PendingOneRttTransmit {
+                transmit: short.clone(),
+                contains_ack: false,
+                packet_count: 1,
+            });
+        }
+        let mut aggregate = driver.pending_transmits.pop_front().unwrap();
+        driver.coalesce_gso_transmits(&mut aggregate, web_time::Instant::now());
+        assert_eq!(aggregate.transmit.segment_size, Some(512));
+        assert_eq!(aggregate.transmit.contents.len(), 1024);
+        assert_eq!(aggregate.packet_count, 2);
     }
 
     #[test]
@@ -9138,30 +9456,60 @@ mod tests {
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     #[test]
     fn coalesces_adjacent_long_header_crypto_packets_within_path_limit() {
-        let datagrams = coalesce_crypto_flight_packets(vec![
-            crypto_flight_packet(quion_proto::crypto::EncryptionLevel::Initial, 500),
-            crypto_flight_packet(quion_proto::crypto::EncryptionLevel::Handshake, 600),
-            crypto_flight_packet(quion_proto::crypto::EncryptionLevel::OneRtt, 100),
-        ]);
-
-        assert_eq!(datagrams.len(), 2);
-        assert_eq!(datagrams[0].contents.len(), 1_100);
-        assert_eq!(datagrams[0].packets.len(), 2);
-        assert_eq!(datagrams[1].contents.len(), 100);
-        assert_eq!(datagrams[1].packets.len(), 1);
+        use quion_proto::crypto::EncryptionLevel::*;
+        let addr = "127.0.0.1:4433".parse().unwrap();
+        let packets = vec![
+            crypto_flight_packet(Initial, 500),
+            crypto_flight_packet(Handshake, 600),
+            crypto_flight_packet(OneRtt, 100),
+        ];
+        let mut datagrams = Vec::new();
+        let result = send_crypto_flight(addr, addr, packets, |tx, count| {
+            datagrams.push((tx.contents.len(), count));
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(datagrams, [(1_100, 2), (100, 1)]);
+        assert_eq!(
+            result
+                .sent
+                .iter()
+                .map(CryptoFlightPacket::len)
+                .collect::<Vec<_>>(),
+            [500, 600, 100]
+        );
+        assert!(result.unsent.is_empty());
     }
 
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     #[test]
     fn does_not_coalesce_crypto_packets_past_initial_path_limit() {
-        let datagrams = coalesce_crypto_flight_packets(vec![
-            crypto_flight_packet(quion_proto::crypto::EncryptionLevel::Initial, 800),
-            crypto_flight_packet(quion_proto::crypto::EncryptionLevel::Handshake, 500),
-        ]);
-
-        assert_eq!(datagrams.len(), 2);
-        assert_eq!(datagrams[0].contents.len(), 800);
-        assert_eq!(datagrams[1].contents.len(), 500);
+        use quion_proto::crypto::EncryptionLevel::*;
+        let addr = "127.0.0.1:4433".parse().unwrap();
+        let packets = vec![
+            crypto_flight_packet(Initial, 800),
+            crypto_flight_packet(Handshake, 500),
+            crypto_flight_packet(OneRtt, 100),
+        ];
+        let buffers = packets
+            .iter()
+            .map(|p| p.contents.as_ptr())
+            .collect::<Vec<_>>();
+        let mut calls = 0;
+        let result = send_crypto_flight(addr, addr, packets, |tx, count| {
+            assert_eq!(count, 1);
+            assert_eq!(tx.contents.as_ptr(), buffers[calls]);
+            calls += 1;
+            Ok(calls == 1)
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(result.sent.len(), 1);
+        assert_eq!(result.sent[0].contents.len(), 800);
+        assert_eq!(result.unsent.len(), 2);
+        assert_eq!(result.unsent[0].contents.as_ptr(), buffers[1]);
+        assert_eq!(result.unsent[0].contents.len(), 500);
+        assert_eq!(result.unsent[1].contents.len(), 100);
     }
 
     #[test]
@@ -10464,6 +10812,23 @@ mod tests {
         assert_eq!(after.memory.payload_bytes(), 0);
     }
 
+    #[cfg(all(
+        feature = "runtime-tokio",
+        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+    ))]
+    #[tokio::test]
+    async fn runtime_work_limiter_counts_only_actual_suspensions_as_yields() {
+        let mut limiter = RuntimeWorkLimiter::new(2);
+        assert!(!limiter.record(true));
+        limiter.track(tokio::task::yield_now()).await;
+        assert!(!limiter.record(false));
+        assert!(!limiter.record(true));
+        limiter.track(std::future::ready(())).await;
+        assert!(limiter.record(false));
+        assert!(!limiter.record(true));
+        assert!(limiter.record(true));
+    }
+
     #[test]
     fn runtime_work_limiter_yields_after_configured_progress_budget() {
         let mut limiter = RuntimeWorkLimiter::new(2);
@@ -10507,17 +10872,21 @@ mod tests {
         crate::connection::EndpointDriverWakeup::wake_driver(&scheduler, 1);
 
         let (first, _) = scheduler.take_ready(now, 1);
-        assert_eq!(first.into_iter().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(first.as_slice(), &[1]);
         assert!(scheduler.has_ready());
 
         let (second, _) = scheduler.take_ready(now, 1);
-        assert_eq!(second.into_iter().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(second.as_slice(), &[2]);
         assert!(!scheduler.has_ready());
 
-        crate::connection::EndpointDriverWakeup::wake_driver(&scheduler, 1);
-        crate::connection::EndpointDriverWakeup::wake_driver(&scheduler, 1);
+        assert!(crate::connection::EndpointDriverWakeup::wake_driver(
+            &scheduler, 1
+        ));
+        assert!(!crate::connection::EndpointDriverWakeup::wake_driver(
+            &scheduler, 1
+        ));
         let (deduplicated, _) = scheduler.take_ready(now, 2);
-        assert_eq!(deduplicated.into_iter().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(deduplicated.as_slice(), &[1]);
     }
 
     #[cfg(all(
@@ -10536,8 +10905,16 @@ mod tests {
         scheduler.schedule(7, Some(current));
 
         let (early, next) = scheduler.take_ready(now + Duration::from_millis(11), 1);
-        assert_eq!(early.into_iter().count(), 0);
+        assert_eq!(early.as_slice().len(), 0);
         assert_eq!(next, Some(current));
+
+        scheduler.schedule(7, Some(current));
+        assert_eq!(scheduler.state.lock().unwrap().deadline_heap.len(), 1);
+        let (due, _) = scheduler.take_ready(current, 1);
+        assert_eq!(due.as_slice(), &[7]);
+        scheduler.schedule(7, Some(current));
+        let (rearmed, _) = scheduler.take_ready(current, 1);
+        assert_eq!(rearmed.as_slice(), &[7]);
 
         for offset in 21..1_000 {
             scheduler.schedule(7, Some(now + Duration::from_millis(offset)));
@@ -10551,7 +10928,7 @@ mod tests {
         assert!(heap_len <= 68);
 
         let (due, _) = scheduler.take_ready(now + Duration::from_secs(1), 1);
-        assert_eq!(due.into_iter().collect::<Vec<_>>(), vec![7]);
+        assert_eq!(due.as_slice(), &[7]);
     }
 
     #[test]
@@ -11586,6 +11963,50 @@ mod tests {
         )));
     }
 
+    #[cfg(all(
+        feature = "runtime-tokio",
+        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+    ))]
+    #[test]
+    fn owned_datagrams_credit_each_udp_payload_once() {
+        let server = Endpoint::server(
+            ServerConfig::builder().build().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let peer = quion_udp::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let remote = peer.local_addr().unwrap();
+        let config = Arc::new(test_server_config());
+        let initial = initial_packet_with_version(0x0a0a_0a0a, Vec::new());
+        let mut coalesced = initial.clone();
+        coalesced.extend_from_slice(&initial);
+        coalesced.extend_from_slice(&[0xc0, 0, 0]);
+        let mut credited = 0;
+        for packet in [vec![0x40; 64], initial, coalesced] {
+            credited += packet.len() as u64;
+            let meta = quion_udp::RecvMeta {
+                local: Some(server.local_addr()),
+                remote,
+                interface: None,
+                ecn: None,
+                segment_size: None,
+                len: packet.len(),
+            };
+            server
+                .process_server_owned_datagram(
+                    &config,
+                    &quion_proto::config::TransportConfig::default(),
+                    meta,
+                    packet,
+                )
+                .unwrap();
+            let state = server.state.lock().unwrap();
+            let budget = state.proto_endpoint.path_budget(remote).unwrap();
+            assert_eq!(budget.bytes_received, credited);
+            assert!(!budget.validated);
+        }
+    }
+
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     #[test]
     fn coalesced_server_datagram_counts_amplification_credit_once() {
@@ -11985,7 +12406,26 @@ mod tests {
         )
         .unwrap();
 
-        connecting.handle_retry_packet(&retry).unwrap();
+        #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+        let before = connecting
+            .state
+            .as_mut()
+            .unwrap()
+            .initial_packet_protector()
+            .unwrap();
+        assert!(connecting.handle_retry_packet(&retry).unwrap());
+        #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+        {
+            let state = connecting.state.as_mut().unwrap();
+            let after = state.initial_packet_protector().unwrap();
+            assert!(!Arc::ptr_eq(&before, &after));
+            assert!(Arc::ptr_eq(
+                &after,
+                &state.initial_packet_protector().unwrap()
+            ));
+            state.discard_initial_state();
+            assert!(state.initial_protection.0.is_none());
+        }
 
         assert_eq!(connecting.original_destination_cid(), retry_src.as_bytes());
         assert_eq!(connecting.initial_token(), b"retry-token");
@@ -13142,7 +13582,14 @@ mod tests {
                     .is_some_and(|connection| {
                         connection.is_handshake_complete()
                             && connection.has_one_rtt_keys()
-                            && connection.peer_transport_parameters().is_some()
+                            && connection.established_connection_taken
+                            && connection.peer_transport_parameters().is_none()
+                            && state.route_connection(&connection.route_cid()).is_some_and(
+                                |established| {
+                                    established.is_established()
+                                        && established.peer_transport_parameters().is_some()
+                                },
+                            )
                     })
             };
             if client_completed && server_completed {
@@ -13241,6 +13688,7 @@ mod tests {
         let connection = client_state.connection.clone();
         let driver = client_state.take_protected_one_rtt_driver().unwrap();
         assert!(connection.is_established());
+        assert!(client_state.peer_transport_parameters.is_none());
         assert!(
             driver
                 .keys
@@ -13390,6 +13838,37 @@ mod tests {
             driver,
             client_buffer,
         )
+    }
+
+    #[cfg(all(
+        feature = "runtime-tokio",
+        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+    ))]
+    #[test]
+    fn endpoint_driver_revisits_receive_after_a_long_send_burst() {
+        let (endpoint, _peer, connection, driver, mut buffer) = established_client_driver();
+        for _ in 0..180 {
+            connection.send_datagram(b"a").unwrap();
+        }
+        let drivers = BTreeMap::from([(
+            0,
+            EndpointOwnedOneRttDriver {
+                id: 0,
+                connection,
+                driver,
+            },
+        )]);
+        let (first, drivers) =
+            endpoint.poll_taken_endpoint_one_rtt_drivers(drivers, &mut buffer, 32);
+        assert_eq!(first.sent_packets, 128);
+        assert!(endpoint.endpoint_driver_scheduler.has_ready());
+        let (next, drivers) =
+            endpoint.poll_taken_endpoint_one_rtt_drivers(drivers, &mut buffer, 32);
+        assert!(next.sent_packets > 0);
+        assert_eq!(
+            drivers[&0].connection.diagnostics().send_datagrams_queued,
+            0
+        );
     }
 
     #[cfg(all(
@@ -13653,6 +14132,44 @@ mod tests {
                 quion_proto::transport_error::TransportErrorCode::KeyUpdateError
             )
         ));
+    }
+
+    #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    #[test]
+    fn paced_previous_phase_ack_does_not_confirm_peer_update() {
+        let (endpoint, peer, connection, mut driver, mut buffer) = established_client_driver();
+        driver.record_one_rtt_packet_sent(false);
+        driver.pending_transmits.push_back(PendingOneRttTransmit {
+            transmit: quion_udp::Transmit {
+                destination: peer.local_addr(),
+                source: None,
+                ecn: None,
+                contents: vec![0; 100],
+                segment_size: None,
+                send_at: Some(web_time::Instant::now()),
+            },
+            contains_ack: true,
+            #[cfg(all(feature = "gso", any(target_os = "linux", test)))]
+            packet_count: 1,
+        });
+        assert!(
+            driver
+                .validate_and_reset_after_peer_key_update(Some(true), 1)
+                .unwrap()
+        );
+        driver.routed_only = true;
+        let progress = endpoint
+            .poll_protected_one_rtt_udp_once(&connection, &mut driver, &mut buffer)
+            .unwrap();
+        assert_eq!(progress.sent_packets, 1);
+        assert_eq!(driver.one_rtt_packets_sent_with_current_key(), 0);
+        assert!(driver.peer_update_ack_pending);
+        connection.send_datagram(b"new phase").unwrap();
+        let progress = endpoint
+            .poll_protected_one_rtt_udp_once(&connection, &mut driver, &mut buffer)
+            .unwrap();
+        assert_eq!(progress.sent_packets, 1);
+        assert_eq!(driver.one_rtt_packets_sent_with_current_key(), 1);
     }
 
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]

@@ -941,6 +941,7 @@ dependencies = [
  "dhat",
  "event-listener",
  "hmac",
+ "parking_lot",
  "quinn",
  "quion-proto",
  "quion-udp",
