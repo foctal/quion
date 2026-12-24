@@ -67,8 +67,8 @@ impl InitialKeys {
         let salt = initial_salt(version)?;
         let initial_secret =
             hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(destination_connection_id.as_bytes());
-        let client_initial_secret = hkdf_expand_label(&initial_secret, b"client in", 32)?;
-        let server_initial_secret = hkdf_expand_label(&initial_secret, b"server in", 32)?;
+        let client_initial_secret = hkdf_expand_label::<32>(&initial_secret, b"client in")?;
+        let server_initial_secret = hkdf_expand_label::<32>(&initial_secret, b"server in")?;
 
         Ok(Self {
             client: derive_packet_key(version, &client_initial_secret)?,
@@ -92,34 +92,27 @@ fn derive_packet_key(version: u32, secret: &[u8]) -> Result<PacketKey> {
         (b"quic key", b"quic iv", b"quic hp")
     };
     let prk = hkdf::Prk::new_less_safe(hkdf::HKDF_SHA256, secret);
-    let key = array_from_vec(hkdf_expand_label(&prk, key_label, AES_128_KEY_LEN)?)?;
-    let iv = array_from_vec(hkdf_expand_label(&prk, iv_label, QUIC_IV_LEN)?)?;
-    let header_protection_key = array_from_vec(hkdf_expand_label(
-        &prk,
-        hp_label,
-        HEADER_PROTECTION_KEY_LEN,
-    )?)?;
-
     Ok(PacketKey {
-        key,
-        iv,
-        header_protection_key,
+        key: hkdf_expand_label(&prk, key_label)?,
+        iv: hkdf_expand_label(&prk, iv_label)?,
+        header_protection_key: hkdf_expand_label(&prk, hp_label)?,
     })
 }
 
-fn hkdf_expand_label(prk: &hkdf::Prk, label: &[u8], len: usize) -> Result<Vec<u8>> {
-    let mut info = Vec::with_capacity(2 + 1 + 6 + label.len() + 1);
-    info.extend_from_slice(&(len as u16).to_be_bytes());
-    info.push((b"tls13 ".len() + label.len()) as u8);
-    info.extend_from_slice(b"tls13 ");
-    info.extend_from_slice(label);
-    info.push(0);
-
-    let binding = [&info[..]];
+fn hkdf_expand_label<const N: usize>(prk: &hkdf::Prk, label: &[u8]) -> Result<[u8; N]> {
+    // ring accepts the HKDF info as consecutive slices. Keep the TLS
+    // length fields and empty context identical to the wire encoding.
+    const PREFIX: &[u8] = b"tls13 ";
+    let length = u16::try_from(N)
+        .map_err(|_| CodecError::ValueOutOfBounds)?
+        .to_be_bytes();
+    let label_len =
+        u8::try_from(PREFIX.len() + label.len()).map_err(|_| CodecError::ValueOutOfBounds)?;
+    let binding: [&[u8]; 5] = [&length, &[label_len], PREFIX, label, &[0]];
     let okm = prk
-        .expand(&binding, HkdfLen(len))
+        .expand(&binding, HkdfLen(N))
         .map_err(|_| CodecError::ValueOutOfBounds)?;
-    let mut out = vec![0; len];
+    let mut out = [0; N];
     okm.fill(&mut out)
         .map_err(|_| CodecError::ValueOutOfBounds)?;
     Ok(out)
@@ -132,10 +125,6 @@ impl hkdf::KeyType for HkdfLen {
     fn len(&self) -> usize {
         self.0
     }
-}
-
-fn array_from_vec<const N: usize>(bytes: Vec<u8>) -> Result<[u8; N]> {
-    bytes.try_into().map_err(|_| CodecError::ValueOutOfBounds)
 }
 
 pub struct InitialPacketProtector {

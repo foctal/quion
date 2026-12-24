@@ -348,6 +348,19 @@ impl Endpoint {
     }
 
     fn touch_path(&mut self, remote: SocketAddr) -> &mut PathBudget {
+        // Consecutive packets on the most recent path cannot change
+        // eviction order. Keep its budget and recency entry in place.
+        if self
+            .path_recency
+            .last()
+            .is_some_and(|&(_, addr)| addr == remote)
+        {
+            return &mut self
+                .paths
+                .get_mut(&remote)
+                .expect("recency tracks a live path")
+                .budget;
+        }
         if let Some(retained) = self.paths.get(&remote) {
             self.path_recency.remove(&(retained.generation, remote));
         } else {
@@ -622,7 +635,10 @@ mod tests {
 
         endpoint.path(first).record_received(10);
         endpoint.path(second).record_received(20);
-        endpoint.path(first).record_received(5);
+        endpoint.path(first).record_received(2);
+        let generation = endpoint.next_path_generation;
+        endpoint.path(first).record_received(3);
+        assert_eq!(endpoint.next_path_generation, generation);
         endpoint.path(third).record_received(30);
 
         assert_eq!(endpoint.tracked_paths(), 2);

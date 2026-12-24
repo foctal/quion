@@ -41,11 +41,16 @@ impl VarInt {
     }
 
     pub fn encode(self, out: &mut Vec<u8>) {
+        self.with_encoding(|bytes| out.extend_from_slice(bytes));
+    }
+
+    #[inline]
+    pub(crate) fn with_encoding<T>(self, write: impl FnOnce(&[u8]) -> T) -> T {
         match self.encoded_len() {
-            1 => out.push(self.0 as u8),
-            2 => out.extend_from_slice(&((self.0 as u16) | 0x4000).to_be_bytes()),
-            4 => out.extend_from_slice(&((self.0 as u32) | 0x8000_0000).to_be_bytes()),
-            8 => out.extend_from_slice(&(self.0 | 0xc000_0000_0000_0000).to_be_bytes()),
+            1 => write(&[self.0 as u8]),
+            2 => write(&((self.0 as u16) | 0x4000).to_be_bytes()),
+            4 => write(&((self.0 as u32) | 0x8000_0000).to_be_bytes()),
+            8 => write(&(self.0 | 0xc000_0000_0000_0000).to_be_bytes()),
             _ => unreachable!(),
         }
     }

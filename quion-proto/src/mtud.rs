@@ -134,7 +134,7 @@ impl MtuDiscovery {
             peer_limit: 65_527,
             config,
             phase: Phase::Initial,
-            suspicious_bursts: Vec::with_capacity(BLACK_HOLE_THRESHOLD),
+            suspicious_bursts: Vec::new(),
             recent_delivery: None,
         }
     }

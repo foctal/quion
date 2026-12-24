@@ -78,6 +78,7 @@ pub use quion_proto::config::AckFrequencyConfig;
 pub use quion_proto::congestion::CongestionAlgorithm;
 pub use quion_proto::mtud::MtuDiscoveryConfig;
 pub use quion_proto::streams::StreamId;
+pub use quion_udp::PacketIo;
 pub use recv_stream::{Chunk, RecvStream};
 #[cfg(feature = "runtime-tokio")]
 pub use runtime::TokioRuntime;

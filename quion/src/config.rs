@@ -281,6 +281,8 @@ impl TransportConfig {
     }
 
     /// Bounds stream metadata independently of payload flow control.
+    /// The limit applies separately to send entries, receive entries, and
+    /// receive reassembly slots (including sparse delivery history).
     pub fn set_max_stream_metadata_entries(&mut self, value: usize) -> &mut Self {
         self.inner.max_stream_metadata_entries = value;
         self
@@ -376,8 +378,8 @@ impl TransportConfig {
         self.max_established_connections
     }
 
-    /// Limits payload memory retained across all connections owned by one
-    /// endpoint.
+    /// Limits shared memory reservations across an endpoint's connections.
+    /// This includes 128 bytes per receive reassembly slot in addition to payload.
     ///
     /// This shared ceiling is enforced in addition to per-connection stream,
     /// CRYPTO, DATAGRAM, and routed-packet limits. Exhausting it applies

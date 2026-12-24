@@ -26,7 +26,10 @@ cargo bench -p quion --bench compare_quinn --all-features
 The benchmark emits one JSON object per stack and scenario. Stream echo, bulk,
 many-stream, active-stream, short-connection, and DATAGRAM scenarios also emit
 allocator-call and requested-byte rates measured over the workload interval
-with an instrumented system allocator.
+with an instrumented system allocator. Call counts include reallocations.
+Requested bytes include allocation growth. Retained bytes subtract
+deallocations, including shrinkage. The allocator counters already include
+these changes, so adding the reallocation delta would count them twice.
 
 The idle-connections scenario establishes a warmup population, then
 reports connection-establishment allocations and the incremental live
@@ -60,6 +63,33 @@ QUION_COMPARE_TRIALS=15 QUION_COMPARE_SCENARIO=bulk-stream \
 Retain the revision, toolchain, feature flags, machine details, configuration,
 and raw trials with any published comparison. Repeat measurements and report
 variation, including cases where quion is slower or uses more memory.
+
+### Isolated comparisons
+
+Use [compare-isolated.py](../scripts/compare-isolated.py) to run each
+stack in a fresh process and alternate which stack runs first. Build
+the benchmark with the following command and set `BENCH` to the executable
+path printed by Cargo.
+
+```sh
+cargo bench --locked -p quion --all-features --bench compare_quinn --no-run
+```
+
+From the repository root, select individual scenarios and save their raw
+samples under `target/`.
+
+```sh
+mkdir -p target/benchmarks
+python3 scripts/compare-isolated.py "$BENCH" stream-echo many-streams recovery \
+  --rounds 4 --trials 3 > target/benchmarks/trials.jsonl
+python3 scripts/summarize-benchmark.py target/benchmarks/trials.jsonl
+```
+
+Use an even number of rounds. Each round starts one process per stack
+and scenario. Trials within one process may be correlated. To compare
+two Quion builds, pass `--baseline-binary` with the path to a separately
+saved executable built with the same features. Review diagnostic output
+for local paths and addresses before sharing it.
 
 ## Allocation and resident memory profiles
 

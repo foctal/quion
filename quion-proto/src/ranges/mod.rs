@@ -56,6 +56,15 @@ impl RangeSet {
         self.ranges.insert(merged_start, merged_end);
     }
 
+    pub(crate) fn overlaps(&self, start: u64, end: u64) -> bool {
+        start < end
+            && self
+                .ranges
+                .range(..end)
+                .next_back()
+                .is_some_and(|(_, &range_end)| range_end > start)
+    }
+
     pub fn contains(&self, value: u64) -> bool {
         self.ranges
             .range(..=value)

@@ -238,6 +238,30 @@ fn ack_recovery(iterations: usize) {
     );
 }
 
+fn missing_ack_only_packets(iterations: usize) {
+    let mut loss = quion_proto::recovery::loss::LossDetector::new();
+    let start = web_time::Instant::now();
+    let level = EncryptionLevel::OneRtt;
+    let started = Instant::now();
+    for cycle in 0..iterations {
+        let number = (cycle as u64) * 2;
+        let now = start + Duration::from_micros(number);
+        loss.on_packet_sent(level, number, 1200, true, now);
+        loss.on_packet_sent(level, number + 1, 32, false, now);
+        // Every data packet is acknowledged. Every ACK-only packet is lost.
+        let ack = Frame::Ack {
+            largest: VarInt::new(number).unwrap(),
+            delay: VarInt::ZERO,
+            first_range: VarInt::ZERO,
+            ranges: Default::default(),
+            ecn: None,
+        };
+        black_box(loss.on_ack_frame(level, &ack, now + Duration::from_micros(1)));
+        black_box(loss.timeout());
+    }
+    report("missing-ack-only-packets", iterations, 0, started.elapsed());
+}
+
 fn datagram_receive(iterations: usize) {
     let encoded = Frame::Datagram {
         data: vec![0x5a; STREAM_PAYLOAD_SIZE].into(),
@@ -290,6 +314,7 @@ fn main() {
     initial_packet_protection(iterations);
     ack_range_tracking(iterations / 16);
     ack_recovery(iterations / 64);
+    missing_ack_only_packets(iterations);
     datagram_receive(iterations);
     cid_route_lookup(iterations.saturating_mul(4));
 }

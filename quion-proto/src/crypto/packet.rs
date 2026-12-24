@@ -75,21 +75,27 @@ impl CryptoPacketBuilder {
     pub fn max_payload_len(&self, level: EncryptionLevel, maximum: usize) -> usize {
         let overhead = match level {
             EncryptionLevel::Initial | EncryptionLevel::Handshake | EncryptionLevel::ZeroRtt => {
-                let ty = if level == EncryptionLevel::Initial {
-                    PacketType::Initial
-                } else if level == EncryptionLevel::Handshake {
-                    PacketType::Handshake
-                } else {
-                    PacketType::ZeroRtt
-                };
-                let mut header = self.long_header(ty);
-                header.length =
-                    Some(crate::VarInt::new(maximum as u64).unwrap_or(crate::VarInt::MAX));
-                Header::Long(header).encode().len() + self.packet_number_len + 16
+                let length_size = crate::VarInt::new(maximum as u64)
+                    .unwrap_or(crate::VarInt::MAX)
+                    .encoded_len();
+                self.long_header_prefix_len(level) + length_size + self.packet_number_len + 16
             }
             EncryptionLevel::OneRtt => 1 + self.dst_cid.len() + self.packet_number_len + 16,
         };
         maximum.saturating_sub(overhead)
+    }
+
+    // First byte, version, two CID lengths and CIDs, and the Initial token
+    // with its length. The variable-width Length field follows this prefix.
+    fn long_header_prefix_len(&self, level: EncryptionLevel) -> usize {
+        let mut len = 7 + self.dst_cid.len() + self.src_cid.len();
+        if level == EncryptionLevel::Initial {
+            len += crate::VarInt::new(self.initial_token.len() as u64)
+                .unwrap_or(crate::VarInt::MAX)
+                .encoded_len()
+                + self.initial_token.len();
+        }
+        len
     }
 
     pub fn build_initial(
@@ -159,30 +165,28 @@ impl CryptoPacketBuilder {
         mut payload: Vec<u8>,
         min_packet_len: usize,
     ) -> Result<Vec<u8>> {
-        let packet_number = self.next_initial_packet_number;
-        let mut packet = protector.protect_initial_packet(
+        // Size before sealing. Length covers the packet number, ciphertext
+        // and tag, but excludes the varint itself. Start with the widest
+        // possible encoding and account for gaps at the varint boundaries.
+        let required =
+            min_packet_len.saturating_sub(self.long_header_prefix_len(EncryptionLevel::Initial));
+        let width = crate::VarInt::new(required as u64)?.encoded_len();
+        let mut body = required.saturating_sub(width);
+        while body + crate::VarInt::new(body as u64)?.encoded_len() < required {
+            body += 1;
+        }
+        let target = body.saturating_sub(self.packet_number_len + 16);
+        if target > payload.len() {
+            payload
+                .try_reserve_exact(target - payload.len())
+                .map_err(|_| CodecError::ValueOutOfBounds)?;
+            payload.resize(target, 0);
+        }
+        let packet = protector.protect_initial_packet(
             self.long_header(PacketType::Initial),
-            packet_number,
+            self.next_initial_packet_number,
             &payload,
         )?;
-        if packet.len() < min_packet_len {
-            payload.extend(std::iter::repeat_n(0, min_packet_len - packet.len()));
-            packet = protector.protect_initial_packet(
-                self.long_header(PacketType::Initial),
-                packet_number,
-                &payload,
-            )?;
-            // Padding can widen the encoded Length field. Remove that extra
-            // byte overhead so the packet still fits an exactly 1,200-byte path.
-            if packet.len() > min_packet_len {
-                payload.truncate(payload.len() - (packet.len() - min_packet_len));
-                packet = protector.protect_initial_packet(
-                    self.long_header(PacketType::Initial),
-                    packet_number,
-                    &payload,
-                )?;
-            }
-        }
         self.next_initial_packet_number += 1;
         Ok(packet)
     }
@@ -311,6 +315,8 @@ pub struct OpenedCryptoPacket {
     pub header: Header,
     pub packet_number: u64,
     pub ecn: Option<EcnCodepoint>,
+    /// Logical frames. Adjacent PADDING bytes produce one padding marker.
+    /// Use the packet's wire length for byte accounting.
     pub frames: SmallVec<[Frame; 2]>,
     /// Largest received DATAGRAM wire size, preserving omitted/nonminimal lengths.
     pub max_datagram_frame_size: Option<usize>,
@@ -473,11 +479,7 @@ impl FramePacketBuilder {
     }
 
     pub fn build_one_rtt(&mut self, keys: &RustlsKeyStore, frames: &[Frame]) -> Result<Vec<u8>> {
-        let payload_len = frames
-            .iter()
-            .map(Frame::encoded_len)
-            .fold(0usize, usize::saturating_add);
-        self.build_one_rtt_with_payload_len(keys, frames, payload_len)
+        self.build_one_rtt_inner(keys, frames, None)
     }
 
     /// Builds a protected 1-RTT packet with PADDING to an exact UDP payload
@@ -488,34 +490,30 @@ impl FramePacketBuilder {
         frames: &[Frame],
         packet_size: usize,
     ) -> Result<Vec<u8>> {
-        let frame_payload_len = frames
-            .iter()
-            .map(Frame::encoded_len)
-            .fold(0usize, usize::saturating_add);
-        let tag_len = keys
-            .one_rtt_tag_len()
-            .ok_or_else(|| CodecError::Crypto("missing local 1-RTT packet key".into()))?;
-        let packet_overhead = 1usize
-            .saturating_add(self.dst_cid.len())
-            .saturating_add(self.packet_number_len)
-            .saturating_add(tag_len);
-        let payload_len = packet_size
-            .checked_sub(packet_overhead)
-            .filter(|payload_len| *payload_len >= frame_payload_len)
-            .ok_or(CodecError::ValueOutOfBounds)?;
-        self.build_one_rtt_with_payload_len(keys, frames, payload_len)
+        self.build_one_rtt_inner(keys, frames, Some(packet_size))
     }
 
-    fn build_one_rtt_with_payload_len(
+    fn build_one_rtt_inner(
         &mut self,
         keys: &RustlsKeyStore,
         frames: &[Frame],
-        payload_len: usize,
+        packet_size: Option<usize>,
     ) -> Result<Vec<u8>> {
         let frame_payload_len = frames
             .iter()
             .map(Frame::encoded_len)
             .fold(0usize, usize::saturating_add);
+        let payload_len = if let Some(size) = packet_size {
+            let tag_len = keys
+                .one_rtt_tag_len()
+                .ok_or_else(|| CodecError::Crypto("missing local 1-RTT packet key".into()))?;
+            let overhead = 1 + self.dst_cid.len() + self.packet_number_len + tag_len;
+            size.checked_sub(overhead)
+                .filter(|len| *len >= frame_payload_len)
+                .ok_or(CodecError::ValueOutOfBounds)?
+        } else {
+            frame_payload_len
+        };
         let packet_number = self.next_one_rtt_packet_number;
         let _span = trace_span!(
             "quion.packet.protect",
@@ -567,6 +565,8 @@ pub struct OpenedFramePacket {
     pub header: Header,
     pub packet_number: u64,
     pub ecn: Option<EcnCodepoint>,
+    /// Logical frames. Adjacent PADDING bytes produce one padding marker.
+    /// Use the packet's wire length for byte accounting.
     pub frames: SmallVec<[Frame; 2]>,
     /// Largest received DATAGRAM wire size, preserving omitted/nonminimal lengths.
     pub max_datagram_frame_size: Option<usize>,
@@ -740,6 +740,15 @@ fn encode_frames(frames: &[Frame]) -> Vec<u8> {
     payload
 }
 
+// Only inspect bytes at a frame boundary. Length-delimited CRYPTO and
+// STREAM data may themselves contain arbitrary runs of zero bytes.
+fn padding_run(payload: &[u8]) -> usize {
+    payload
+        .iter()
+        .position(|&byte| byte != 0)
+        .unwrap_or(payload.len())
+}
+
 fn decode_frames(mut payload: &[u8]) -> Result<(SmallVec<[Frame; 2]>, Option<usize>)> {
     if payload.is_empty() {
         return Err(CodecError::Transport(TransportErrorCode::ProtocolViolation));
@@ -747,6 +756,12 @@ fn decode_frames(mut payload: &[u8]) -> Result<(SmallVec<[Frame; 2]>, Option<usi
     let mut frames = SmallVec::new();
     let mut max_datagram: Option<usize> = None;
     while !payload.is_empty() {
+        if payload[0] == 0 {
+            let len = padding_run(payload);
+            frames.push(Frame::Padding);
+            payload = &payload[len..];
+            continue;
+        }
         let (frame, consumed) = Frame::decode(payload)?;
         if consumed == 0 || consumed > payload.len() {
             return Err(CodecError::MalformedFrame);
@@ -767,6 +782,12 @@ fn decode_frames_bytes(mut payload: Bytes) -> Result<(SmallVec<[Frame; 2]>, Opti
     let mut frames = SmallVec::new();
     let mut max_datagram: Option<usize> = None;
     while !payload.is_empty() {
+        if payload[0] == 0 {
+            let len = padding_run(&payload);
+            frames.push(Frame::Padding);
+            payload = payload.slice(len..);
+            continue;
+        }
         let (frame, consumed) = Frame::decode_bytes(payload.clone())?;
         if consumed == 0 || consumed > payload.len() {
             return Err(CodecError::MalformedFrame);
@@ -810,6 +831,24 @@ mod tests {
 
     use super::*;
     use crate::crypto::{Side, initial::InitialKeys};
+
+    #[test]
+    fn padding_runs_stop_at_frame_boundaries() {
+        let mut wire = vec![0; 1200];
+        let frames = decode_frames(&wire).unwrap().0;
+        assert_eq!(frames.as_slice(), &[Frame::Padding]);
+        assert!(!frames.spilled());
+        wire.extend([0x06, 0, 3, 0, 0, 0, 0, 0, 1]);
+        let (borrowed, _) = decode_frames(&wire).unwrap();
+        let (owned, _) = decode_frames_bytes(wire.clone().into()).unwrap();
+        assert_eq!(borrowed, owned);
+        assert!(
+            matches!(borrowed.as_slice(), [Frame::Padding, Frame::Crypto { data, .. }, Frame::Padding, Frame::Ping] if data.as_ref() == [0; 3])
+        );
+        wire.extend([0, 0, 0x06]);
+        assert!(decode_frames(&wire).is_err());
+        assert!(decode_frames_bytes(wire.into()).is_err());
+    }
 
     #[test]
     fn initial_packet_builder_and_opener_roundtrip_crypto_frames() {
@@ -893,6 +932,35 @@ mod tests {
                 .iter()
                 .all(|frame| matches!(frame, Frame::Padding))
         );
+    }
+
+    #[test]
+    fn initial_padding_handles_length_and_token_varint_boundaries() {
+        let dst = ConnectionId::from_slice(b"dst").unwrap();
+        let src = ConnectionId::from_slice(b"src").unwrap();
+        let keys = InitialKeys::derive(QUIC_VERSION_1, &dst).unwrap();
+        let client = InitialPacketProtector::new(&keys, Side::Client).unwrap();
+        let server = InitialPacketProtector::new(&keys, Side::Server).unwrap();
+        let mut builder = CryptoPacketBuilder::new(dst, src);
+        for token_len in [0, 63, 64] {
+            builder.set_initial_token(vec![1; token_len]);
+            let prefix = 13 + if token_len < 64 { 1 } else { 2 } + token_len;
+            for (min, actual) in [
+                (64, 64),
+                (65, 66),
+                (66, 66),
+                (16385, 16385),
+                (16386, 16388),
+                (16387, 16388),
+            ] {
+                let mut packet = builder
+                    .build_initial_frames_padded(&client, &[Frame::Ping], prefix + min)
+                    .unwrap();
+                assert_eq!(packet.len(), prefix + actual);
+                let opened = CryptoPacketOpener::open_initial(&server, &mut packet, None).unwrap();
+                assert_eq!(opened.frames.as_slice(), &[Frame::Ping, Frame::Padding]);
+            }
+        }
     }
 
     #[test]

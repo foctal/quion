@@ -1,29 +1,14 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     task::{Context, Poll},
 };
-
-#[cfg(all(
-    feature = "runtime-tokio",
-    any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-))]
-use tokio::sync::Notify;
 
 use quion_proto::{VarInt, streams::StreamId};
 use smallvec::SmallVec;
 
-#[cfg(all(
-    feature = "runtime-tokio",
-    any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-))]
-use crate::connection::EndpointRuntimeNotify;
-use crate::{
-    connection::{ClosedState, ProtocolMemoryTracker, StreamResetState, StreamWakers},
-    error::ReadError,
-    qlog::SharedQlogState,
-};
+use crate::{connection::StreamContext, error::ReadError};
 
 /// Owned chunk returned by unordered or chunked stream reads.
 pub type Chunk = quion_proto::streams::Chunk;
@@ -31,98 +16,41 @@ pub type Chunk = quion_proto::streams::Chunk;
 /// Receive half of a QUIC stream. Dropping it requests STOP_SENDING with code zero.
 #[derive(Debug, Default)]
 pub struct RecvStream {
-    proto: Option<Arc<Mutex<quion_proto::connection::Connection>>>,
-    closed_state: Option<Arc<Mutex<ClosedState>>>,
-    qlog: SharedQlogState,
-    stream_wakers: Option<Arc<Mutex<StreamWakers>>>,
-    stream_reset_state: Option<Arc<Mutex<StreamResetState>>>,
-    protocol_memory: Arc<ProtocolMemoryTracker>,
+    context: Arc<StreamContext>,
     stream_id: Option<StreamId>,
-    #[cfg(all(
-        feature = "runtime-tokio",
-        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-    ))]
-    runtime_notify: Option<Arc<Notify>>,
-    #[cfg(all(
-        feature = "runtime-tokio",
-        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-    ))]
-    endpoint_runtime_notify: Arc<Mutex<Option<EndpointRuntimeNotify>>>,
     buffer: Vec<u8>,
     offset: usize,
     read_mode: ReadMode,
+    retired: bool,
 }
 
 impl Drop for RecvStream {
     fn drop(&mut self) {
         // A dropped receive half abandons unread data with application code zero.
-        let _ = self.stop(VarInt::ZERO);
+        if !self.retired {
+            let _ = self.stop(VarInt::ZERO);
+        }
         let Some(stream_id) = self.stream_id else {
             return;
         };
-        if let Some(stream_wakers) = &self.stream_wakers {
-            stream_wakers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove_reader(stream_id);
+        if let Some(stream_wakers) = &self.context.stream_wakers {
+            stream_wakers.lock().remove_reader(stream_id);
         }
-        if let Some(stream_reset_state) = &self.stream_reset_state {
-            stream_reset_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove_handle(stream_id);
+        if let Some(stream_reset_state) = &self.context.stream_reset_state {
+            stream_reset_state.lock().remove_handle(stream_id);
         }
     }
 }
 
 impl RecvStream {
-    // Stream handles share independently synchronized connection services;
-    // keeping these explicit avoids another allocation and indirection.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        proto: Arc<Mutex<quion_proto::connection::Connection>>,
-        closed_state: Arc<Mutex<ClosedState>>,
-        qlog: SharedQlogState,
-        stream_wakers: Arc<Mutex<StreamWakers>>,
-        stream_reset_state: Arc<Mutex<StreamResetState>>,
-        protocol_memory: Arc<ProtocolMemoryTracker>,
-        #[cfg(all(
-            feature = "runtime-tokio",
-            any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-        ))]
-        runtime_notify: Arc<Notify>,
-        #[cfg(all(
-            feature = "runtime-tokio",
-            any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-        ))]
-        endpoint_runtime_notify: Arc<Mutex<Option<EndpointRuntimeNotify>>>,
-        stream_id: StreamId,
-    ) -> Self {
-        stream_reset_state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .register_handle(stream_id);
+    pub(crate) fn new(context: Arc<StreamContext>, stream_id: StreamId) -> Self {
         Self {
-            proto: Some(proto),
-            closed_state: Some(closed_state),
-            qlog,
-            stream_wakers: Some(stream_wakers),
-            stream_reset_state: Some(stream_reset_state),
-            protocol_memory,
+            context,
             stream_id: Some(stream_id),
-            #[cfg(all(
-                feature = "runtime-tokio",
-                any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-            ))]
-            runtime_notify: Some(runtime_notify),
-            #[cfg(all(
-                feature = "runtime-tokio",
-                any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-            ))]
-            endpoint_runtime_notify,
             buffer: Vec::new(),
             offset: 0,
             read_mode: ReadMode::Unknown,
+            retired: false,
         }
     }
 
@@ -147,13 +75,15 @@ impl RecvStream {
     /// peer has not supplied a final size yet. This does not consume data or
     /// imply that the reliable prefix has been delivered.
     pub fn final_size(&self) -> Option<u64> {
-        let (Some(proto), Some(id), Some(state)) =
-            (&self.proto, self.stream_id, &self.stream_reset_state)
-        else {
+        let (Some(proto), Some(id), Some(state)) = (
+            &self.context.proto,
+            self.stream_id,
+            &self.context.stream_reset_state,
+        ) else {
             return None;
         };
-        let proto = proto.lock().unwrap_or_else(|p| p.into_inner());
-        let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+        let proto = proto.lock();
+        let mut state = state.lock();
         if let Some(size) = proto.recv_stream_final_size(id) {
             state.set_final_size(id, size);
         }
@@ -219,40 +149,30 @@ impl RecvStream {
     /// Requests that the peer stop sending this stream.
     pub fn stop(&mut self, error_code: VarInt) -> Result<(), ReadError> {
         self.check_closed()?;
-        let _ = self.final_size();
-        if let (Some(proto), Some(stream_id)) = (&self.proto, self.stream_id) {
-            let mut proto = proto
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let (Some(proto), Some(stream_id)) = (&self.context.proto, self.stream_id) {
+            let mut proto = proto.lock();
+            // Retired streams have no unread bytes or credit to release.
+            // Suppress the otherwise redundant wake of the UDP driver.
+            if proto.is_recv_stream_closed(stream_id) {
+                return Ok(());
+            }
+            if let Some(size) = proto.recv_stream_final_size(stream_id)
+                && let Some(state) = &self.context.stream_reset_state
+            {
+                state.lock().set_final_size(stream_id, size);
+            }
             proto
                 .stop_recv_stream(stream_id, error_code)
                 .map_err(map_read_error)?;
-            self.protocol_memory
+            self.context
+                .protocol_memory
                 .reconcile(proto.memory_stats().payload_bytes());
             let events = proto.drain_qlog_events();
             drop(proto);
-            self.qlog.publish(events);
-            self.notify_runtime_activity();
+            self.context.qlog.publish(events);
+            self.context.notify_runtime_activity();
         }
         Ok(())
-    }
-
-    fn notify_runtime_activity(&self) {
-        #[cfg(all(
-            feature = "runtime-tokio",
-            any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-        ))]
-        if let Some(notify) = self
-            .endpoint_runtime_notify
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .cloned()
-        {
-            notify.notify();
-        } else if let Some(notify) = &self.runtime_notify {
-            notify.notify_one();
-        }
     }
 
     fn poll_read_chunk(
@@ -285,29 +205,19 @@ impl RecvStream {
             Some(stream_wakers),
             Some(stream_reset_state),
         ) = (
-            &self.proto,
+            &self.context.proto,
             self.stream_id,
-            &self.closed_state,
-            &self.stream_wakers,
-            &self.stream_reset_state,
+            &self.context.closed_state,
+            &self.context.stream_wakers,
+            &self.context.stream_reset_state,
         ) {
-            if let Some(error) = closed_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .error
-                .clone()
-            {
+            if let Some(error) = closed_state.error.get().cloned() {
                 return Poll::Ready(Err(ReadError::ConnectionLost(error)));
             }
 
-            let mut proto = proto
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut proto = proto.lock();
             if let Some(size) = proto.recv_stream_final_size(stream_id) {
-                stream_reset_state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .set_final_size(stream_id, size);
+                stream_reset_state.lock().set_final_size(stream_id, size);
             }
             let mut chunks = SmallVec::<[Chunk; 8]>::new();
             let mut remaining = max_size;
@@ -324,51 +234,37 @@ impl RecvStream {
                 }
             }
             if !chunks.is_empty() {
-                let reset_deliverable = proto.recv_stream_reset_error(stream_id).is_some();
+                if chunks.last().is_some_and(|chunk| chunk.fin) {
+                    self.retired = proto.is_recv_stream_closed(stream_id);
+                }
                 // Read-driven credit updates must wake the driver, but a read
                 // below the credit threshold creates no wire work. Check while
                 // holding the protocol lock so a queued update cannot be missed.
                 let needs_transmit = proto.has_pending_transmit();
-                self.protocol_memory
+                self.context
+                    .protocol_memory
                     .reconcile(proto.memory_stats().payload_bytes());
                 let events = proto.drain_qlog_events();
                 drop(proto);
-                self.qlog.publish(events);
+                self.context.qlog.publish(events);
                 if needs_transmit {
-                    self.notify_runtime_activity();
-                }
-                if reset_deliverable
-                    && let Some(waker) = stream_reset_state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .wake_waiter(stream_id)
-                {
-                    waker.wake();
+                    self.context.notify_runtime_activity();
                 }
                 return Poll::Ready(Ok(chunks));
             }
-            if let Some(error_code) = proto.recv_stream_reset_error(stream_id).or_else(|| {
-                stream_reset_state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .reset_reason(stream_id)
-            }) {
+            if let Some(error_code) = proto
+                .recv_stream_reset_error(stream_id)
+                .or_else(|| stream_reset_state.lock().reset_reason(stream_id))
+            {
                 return Poll::Ready(Err(ReadError::Reset(error_code)));
             }
             let finished = proto.is_recv_stream_finished(stream_id);
             if !finished {
-                stream_wakers
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .register_reader(stream_id, cx.waker());
-                stream_reset_state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .register_waiter(stream_id, cx.waker());
+                stream_wakers.lock().register_reader(stream_id, cx.waker());
             }
             let events = proto.drain_qlog_events();
             drop(proto);
-            self.qlog.publish(events);
+            self.context.qlog.publish(events);
             if finished {
                 return Poll::Ready(Ok(chunks));
             }
@@ -396,12 +292,8 @@ impl RecvStream {
     }
 
     fn check_closed(&self) -> Result<(), ReadError> {
-        if let Some(closed_state) = &self.closed_state
-            && let Some(error) = closed_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .error
-                .clone()
+        if let Some(closed_state) = &self.context.closed_state
+            && let Some(error) = closed_state.error.get().cloned()
         {
             return Err(ReadError::ConnectionLost(error));
         }
@@ -425,13 +317,10 @@ impl RecvStream {
     }
 
     fn has_buffered_data(&self) -> bool {
-        let (Some(proto), Some(stream_id)) = (&self.proto, self.stream_id) else {
+        let (Some(proto), Some(stream_id)) = (&self.context.proto, self.stream_id) else {
             return self.offset < self.buffer.len();
         };
-        proto
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .recv_stream_has_buffered_data(stream_id)
+        proto.lock().recv_stream_has_buffered_data(stream_id)
     }
 }
 
@@ -486,30 +375,26 @@ impl Future for ReceivedFinalSize<'_> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let stream = &mut self.get_mut().stream;
         let (Some(proto), Some(id), Some(state), Some(wakers)) = (
-            &stream.proto,
+            &stream.context.proto,
             stream.stream_id,
-            &stream.stream_reset_state,
-            &stream.stream_wakers,
+            &stream.context.stream_reset_state,
+            &stream.context.stream_wakers,
         ) else {
             return Poll::Ready(Err(ReadError::FinishedEarly));
         };
         // Register under the protocol lock, following the same lock order as reads.
-        let proto = proto.lock().unwrap_or_else(|p| p.into_inner());
-        let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+        let proto = proto.lock();
+        let mut state = state.lock();
         if let Some(size) = proto.recv_stream_final_size(id) {
             state.set_final_size(id, size);
         }
         if let Some(size) = state.final_size(id) {
             return Poll::Ready(Ok(size));
         }
-        if let Err(error) = stream.check_closed() {
-            return Poll::Ready(Err(error));
-        }
-        wakers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .register_reader(id, cx.waker());
-        state.register_waiter(id, cx.waker());
+        wakers.lock().register_reader(id, cx.waker());
+        drop(state);
+        drop(proto);
+        stream.check_closed()?;
         Poll::Pending
     }
 }
@@ -530,45 +415,29 @@ impl Future for ReceivedReset<'_> {
             Some(stream_wakers),
             Some(stream_reset_state),
         ) = (
-            &this.stream.proto,
+            &this.stream.context.proto,
             this.stream.stream_id,
-            &this.stream.closed_state,
-            &this.stream.stream_wakers,
-            &this.stream.stream_reset_state,
+            &this.stream.context.closed_state,
+            &this.stream.context.stream_wakers,
+            &this.stream.context.stream_reset_state,
         )
         else {
             return Poll::Ready(Ok(None));
         };
-        if let Some(error) = closed_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .error
-            .clone()
-        {
+        if let Some(error) = closed_state.error.get().cloned() {
             return Poll::Ready(Err(ReadError::ConnectionLost(error)));
         }
-        let proto = proto
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(error_code) = proto.recv_stream_reset_error(stream_id).or_else(|| {
-            stream_reset_state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .reset_reason(stream_id)
-        }) {
+        let proto = proto.lock();
+        if let Some(error_code) = proto
+            .recv_stream_reset_error(stream_id)
+            .or_else(|| stream_reset_state.lock().reset_reason(stream_id))
+        {
             return Poll::Ready(Ok(Some(error_code)));
         }
         if proto.is_recv_stream_finished(stream_id) {
             return Poll::Ready(Ok(None));
         }
-        stream_wakers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .register_reader(stream_id, cx.waker());
-        stream_reset_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .register_waiter(stream_id, cx.waker());
+        stream_wakers.lock().register_reader(stream_id, cx.waker());
         drop(proto);
         this.stream.check_closed()?;
         Poll::Pending
@@ -637,12 +506,23 @@ impl ReadToEnd<'_> {
         if next_len <= self.out.capacity() || next_len < Self::BULK_RESERVE_THRESHOLD {
             return;
         }
-        let target = next_len
-            .saturating_mul(8)
-            .min(self.max_size)
-            .min(Self::MAX_BULK_RESERVE)
-            .max(next_len);
+        let target = Self::bulk_capacity(next_len, self.max_size);
         self.out.reserve_exact(target - self.out.len());
+    }
+
+    fn bulk_capacity(next_len: usize, limit: usize) -> usize {
+        // Once a stream crosses the initial reserve cap, exact growth on
+        // every packet can repeatedly copy the entire accumulated response.
+        // Limit both speculative growth and the caller's total commitment.
+        if next_len > Self::MAX_BULK_RESERVE {
+            let extra = (next_len / 8).min(Self::MAX_BULK_RESERVE);
+            next_len.saturating_add(extra).min(limit)
+        } else {
+            next_len
+                .saturating_mul(8)
+                .min(Self::MAX_BULK_RESERVE)
+                .min(limit)
+        }
     }
 }
 
@@ -667,12 +547,19 @@ impl Future for ReadToEnd<'_> {
                 };
             }
 
-            match self.stream.poll_read_chunks(cx, remaining, true, 32) {
+            // Stay within the inline chunk array and release the protocol
+            // lock before appending each batch to the caller's buffer.
+            match self.stream.poll_read_chunks(cx, remaining, true, 8) {
                 Poll::Ready(Ok(chunks)) if !chunks.is_empty() => {
                     for chunk in chunks {
                         let next_len = self.out.len().saturating_add(chunk.bytes.len());
                         if next_len > self.max_size {
                             return Poll::Ready(Err(ReadError::TooLong(self.max_size)));
+                        }
+                        // A complete one-chunk response can hand its allocation
+                        // to the caller. Shared slices still copy on conversion.
+                        if self.out.is_empty() && chunk.fin {
+                            return Poll::Ready(Ok(chunk.bytes.into()));
                         }
                         self.reserve_for(next_len);
                         self.out.extend_from_slice(&chunk.bytes);
@@ -701,5 +588,33 @@ impl Future for ReadChunk<'_> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         this.stream.poll_read_chunk(cx, this.max_size, this.ordered)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_growth_crosses_reserve_threshold_without_one_allocation_per_packet() {
+        let threshold = ReadToEnd::MAX_BULK_RESERVE;
+        let mut capacity = threshold;
+        let mut growths = 0;
+        for len in (threshold + 1..threshold + 128 * 1024).step_by(1200) {
+            if len > capacity {
+                capacity = ReadToEnd::bulk_capacity(len, usize::MAX);
+                growths += 1;
+            }
+            assert!((len..=len + threshold).contains(&capacity));
+        }
+        assert_eq!(growths, 1);
+        assert_eq!(
+            ReadToEnd::bulk_capacity(threshold + 1, threshold + 2),
+            threshold + 2
+        );
+        assert_eq!(
+            ReadToEnd::bulk_capacity(usize::MAX - 1, usize::MAX),
+            usize::MAX
+        );
     }
 }

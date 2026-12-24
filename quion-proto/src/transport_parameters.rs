@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use smallvec::SmallVec;
+
 use crate::{
     cid::ConnectionId,
     coding::{Reader, Writer},
@@ -41,7 +43,9 @@ pub const MAX_TRANSPORT_PARAMETERS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransportParameters {
-    values: BTreeMap<u64, Vec<u8>>,
+    // Inline all variable-length integers and common eight-byte CIDs.
+    // Larger extension values remain bounded by the wire decoder.
+    values: BTreeMap<u64, SmallVec<[u8; 8]>>,
 }
 
 impl Default for TransportParameters {
@@ -97,18 +101,15 @@ impl TransportParameters {
         if let Some(min_ack_delay) = config.min_ack_delay {
             params.set_var(ids::MIN_ACK_DELAY, min_ack_delay);
         }
-        params.set_bytes(
+        params.set_slice(
             ids::INITIAL_SOURCE_CONNECTION_ID,
-            initial_source_cid.as_bytes().to_vec(),
+            initial_source_cid.as_bytes(),
         );
         if let Some(cid) = original_destination_cid {
-            params.set_bytes(
-                ids::ORIGINAL_DESTINATION_CONNECTION_ID,
-                cid.as_bytes().to_vec(),
-            );
+            params.set_slice(ids::ORIGINAL_DESTINATION_CONNECTION_ID, cid.as_bytes());
         }
         if let Some(cid) = retry_source_cid {
-            params.set_bytes(ids::RETRY_SOURCE_CONNECTION_ID, cid.as_bytes().to_vec());
+            params.set_slice(ids::RETRY_SOURCE_CONNECTION_ID, cid.as_bytes());
         }
         if let Some(max_datagram_frame_size) =
             max_datagram_frame_size.or(config.max_datagram_frame_size)
@@ -116,13 +117,13 @@ impl TransportParameters {
             params.set_var(ids::MAX_DATAGRAM_FRAME_SIZE, max_datagram_frame_size);
         }
         if config.reset_stream_at {
-            params.set_bytes(ids::RESET_STREAM_AT, []);
+            params.set_slice(ids::RESET_STREAM_AT, &[]);
         }
         if config.disable_active_migration {
-            params.set_bytes(ids::DISABLE_ACTIVE_MIGRATION, []);
+            params.set_slice(ids::DISABLE_ACTIVE_MIGRATION, &[]);
         }
         if let Some(stateless_reset_token) = stateless_reset_token {
-            params.set_bytes(ids::STATELESS_RESET_TOKEN, stateless_reset_token);
+            params.set_slice(ids::STATELESS_RESET_TOKEN, &stateless_reset_token);
         }
         params
     }
@@ -151,7 +152,7 @@ impl TransportParameters {
             }
             let id = r.get_var()?.into_inner();
             let len = r.get_var()?.as_length()?;
-            let value = r.get_bytes(len)?.to_vec();
+            let value = SmallVec::from_slice(r.get_bytes(len)?);
             if values.insert(id, value).is_some() {
                 return Err(CodecError::DuplicateTransportParameter(id));
             }
@@ -170,7 +171,7 @@ impl TransportParameters {
     }
 
     pub fn get(&self, id: u64) -> Option<&[u8]> {
-        self.values.get(&id).map(Vec::as_slice)
+        self.values.get(&id).map(SmallVec::as_slice)
     }
 
     pub fn get_var(&self, id: u64) -> Result<Option<VarInt>> {
@@ -298,17 +299,20 @@ impl TransportParameters {
     }
 
     pub fn set_bytes(&mut self, id: u64, value: impl Into<Vec<u8>>) {
-        self.values.insert(id, value.into());
+        self.values.insert(id, SmallVec::from_vec(value.into()));
+    }
+
+    fn set_slice(&mut self, id: u64, value: &[u8]) {
+        self.values.insert(id, SmallVec::from_slice(value));
     }
 
     pub fn set_var(&mut self, id: u64, value: VarInt) {
-        let mut bytes = Vec::new();
-        value.encode(&mut bytes);
-        self.set_bytes(id, bytes);
+        self.values
+            .insert(id, value.with_encoding(SmallVec::from_slice));
     }
 
     pub fn remove(&mut self, id: u64) -> Option<Vec<u8>> {
-        self.values.remove(&id)
+        self.values.remove(&id).map(SmallVec::into_vec)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (u64, &[u8])> {
@@ -449,6 +453,26 @@ mod tests {
             decoded.get_var(ids::INITIAL_MAX_DATA).unwrap(),
             Some(VarInt::from_u32(1024))
         );
+    }
+
+    #[test]
+    fn parameter_storage_preserves_widths_and_extension_values() {
+        let mut params = TransportParameters::new();
+        for number in [0, 63, 64, 16_383, 16_384, 1 << 30, VarInt::MAX.into_inner()] {
+            let value = VarInt::new(number).unwrap();
+            params.set_var(123, value);
+            let mut wire = Vec::new();
+            value.encode(&mut wire);
+            assert_eq!(params.get(123), Some(wire.as_slice()));
+        }
+        for size in [0, 1, 8, 16, 17, 20, 257] {
+            let value = vec![0x5a; size];
+            params.set_bytes(456, value.clone());
+            let mut decoded = TransportParameters::decode(&params.encode()).unwrap();
+            assert_eq!(decoded, params);
+            assert_eq!(decoded.remove(456), Some(value));
+            assert_eq!(decoded.remove(456), None);
+        }
     }
 
     #[test]

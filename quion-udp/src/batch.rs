@@ -7,25 +7,13 @@ use crate::{RecvMeta, Transmit};
 // Cache one typical I/O batch. Larger batches still process every datagram.
 const MAX_CACHED_BUFFERS: usize = 32;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct BatchRecv {
     pub(crate) packets: VecDeque<(Vec<u8>, RecvMeta)>,
     pub(crate) reusable_buffers: Vec<Vec<u8>>,
     #[cfg(target_os = "linux")]
     pub(crate) gro_buffers: Vec<Vec<u8>>,
     next_receive_capacity: usize,
-}
-
-impl Default for BatchRecv {
-    fn default() -> Self {
-        Self {
-            packets: VecDeque::new(),
-            reusable_buffers: Vec::new(),
-            #[cfg(target_os = "linux")]
-            gro_buffers: Vec::new(),
-            next_receive_capacity: 1,
-        }
-    }
 }
 
 impl BatchRecv {
@@ -93,6 +81,29 @@ impl BatchRecv {
         segment_count
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_gro_buffer(&mut self) -> Vec<u8> {
+        self.gro_buffers
+            .pop()
+            .unwrap_or_else(|| vec![0; u16::MAX as usize])
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn copy_gro_message(
+        &mut self,
+        buffer: &[u8],
+        meta: &RecvMeta,
+        limit: usize,
+    ) -> usize {
+        let bytes = &buffer[..meta.len.min(buffer.len())];
+        let stride = meta
+            .segment_size
+            .filter(|&size| size != 0)
+            .unwrap_or(bytes.len())
+            .max(1);
+        self.copy_segments(bytes, meta, stride, limit)
+    }
+
     pub(crate) fn copy_segments(
         &mut self,
         bytes: &[u8],
@@ -129,6 +140,12 @@ impl BatchRecv {
         if requested == 0 {
             return;
         }
+        // A single datagram followed by WouldBlock is common for request-response
+        // traffic. Grow only after two consecutive occupied polls.
+        if requested == 1 && (received == 0 || self.next_receive_capacity == 0) {
+            self.next_receive_capacity = usize::from(received != 0);
+            return;
+        }
         self.next_receive_capacity = if received >= requested {
             requested.saturating_mul(2)
         } else if received.saturating_mul(2) < requested {
@@ -142,6 +159,10 @@ impl BatchRecv {
 
 #[derive(Debug, Default)]
 pub struct BatchSend {
+    // The shared send API also permits concurrent callers. Contention
+    // falls back to individual datagrams instead of waiting for storage.
+    #[cfg(windows)]
+    pub(crate) send_scratch: std::sync::Mutex<Vec<u8>>,
     transmits: Vec<Transmit>,
     pub(crate) reusable_payloads: Vec<Vec<u8>>,
 }
@@ -166,6 +187,11 @@ impl BatchSend {
 
     pub fn is_empty(&self) -> bool {
         self.transmits.is_empty()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn as_slice(&self) -> &[Transmit] {
+        &self.transmits
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Transmit> {
@@ -321,6 +347,13 @@ mod tests {
         let mut batch = BatchRecv::default();
         assert_eq!(batch.adaptive_receive_capacity(32), 1);
 
+        for _ in 0..4 {
+            batch.record_receive_batch(1, 1);
+            assert_eq!(batch.adaptive_receive_capacity(32), 1);
+            batch.record_receive_batch(1, 0);
+        }
+        batch.record_receive_batch(1, 1);
+        assert_eq!(batch.adaptive_receive_capacity(32), 1);
         batch.record_receive_batch(1, 1);
         assert_eq!(batch.adaptive_receive_capacity(32), 2);
         batch.record_receive_batch(2, 2);

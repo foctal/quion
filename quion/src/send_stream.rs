@@ -1,27 +1,15 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     task::{Context, Poll},
 };
 
-#[cfg(all(
-    feature = "runtime-tokio",
-    any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-))]
-use tokio::sync::Notify;
-
 use quion_proto::{VarInt, streams::StreamId};
 
-#[cfg(all(
-    feature = "runtime-tokio",
-    any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-))]
-use crate::connection::EndpointRuntimeNotify;
 use crate::{
-    connection::{ClosedState, ProtocolMemoryTracker, StreamStopState, StreamWriteState},
+    connection::StreamContext,
     error::{ConnectionError, WriteError},
-    qlog::SharedQlogState,
 };
 
 /// Lower values receive scheduling preference over higher values.
@@ -31,23 +19,8 @@ pub struct StreamPriority(pub u16);
 /// Send half of a QUIC stream. Dropping it queues FIN after buffered data.
 #[derive(Debug, Default)]
 pub struct SendStream {
-    proto: Option<Arc<Mutex<quion_proto::connection::Connection>>>,
-    closed_state: Option<Arc<Mutex<ClosedState>>>,
-    qlog: SharedQlogState,
-    write_state: Option<Arc<Mutex<StreamWriteState>>>,
-    stop_state: Option<Arc<Mutex<StreamStopState>>>,
-    protocol_memory: Arc<ProtocolMemoryTracker>,
+    context: Arc<StreamContext>,
     stream_id: Option<StreamId>,
-    #[cfg(all(
-        feature = "runtime-tokio",
-        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-    ))]
-    runtime_notify: Option<Arc<Notify>>,
-    #[cfg(all(
-        feature = "runtime-tokio",
-        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-    ))]
-    endpoint_runtime_notify: Arc<Mutex<Option<EndpointRuntimeNotify>>>,
     buffer: Vec<u8>,
     finished: bool,
     priority: StreamPriority,
@@ -59,67 +32,21 @@ impl Drop for SendStream {
             let _ = self.finish();
         }
         if let Some(id) = self.stream_id {
-            if let Some(state) = &self.write_state {
-                state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .wake_writer(id);
+            if let Some(state) = &self.context.write_state {
+                state.lock().wake_writer(id);
             }
-            if let Some(state) = &self.stop_state {
-                state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove_handle(id);
+            if let Some(state) = &self.context.stop_state {
+                state.lock().remove_handle(id);
             }
         }
     }
 }
 
 impl SendStream {
-    // Stream handles share independently synchronized connection services;
-    // keeping these explicit avoids another allocation and indirection.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        proto: Arc<Mutex<quion_proto::connection::Connection>>,
-        closed_state: Arc<Mutex<ClosedState>>,
-        qlog: SharedQlogState,
-        write_state: Arc<Mutex<StreamWriteState>>,
-        stop_state: Arc<Mutex<StreamStopState>>,
-        protocol_memory: Arc<ProtocolMemoryTracker>,
-        #[cfg(all(
-            feature = "runtime-tokio",
-            any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-        ))]
-        runtime_notify: Arc<Notify>,
-        #[cfg(all(
-            feature = "runtime-tokio",
-            any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-        ))]
-        endpoint_runtime_notify: Arc<Mutex<Option<EndpointRuntimeNotify>>>,
-        stream_id: StreamId,
-    ) -> Self {
-        stop_state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .register_handle(stream_id);
+    pub(crate) fn new(context: Arc<StreamContext>, stream_id: StreamId) -> Self {
         Self {
-            proto: Some(proto),
-            closed_state: Some(closed_state),
-            qlog,
-            write_state: Some(write_state),
-            stop_state: Some(stop_state),
-            protocol_memory,
+            context,
             stream_id: Some(stream_id),
-            #[cfg(all(
-                feature = "runtime-tokio",
-                any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-            ))]
-            runtime_notify: Some(runtime_notify),
-            #[cfg(all(
-                feature = "runtime-tokio",
-                any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-            ))]
-            endpoint_runtime_notify,
             buffer: Vec::new(),
             finished: false,
             priority: StreamPriority::default(),
@@ -157,18 +84,17 @@ impl SendStream {
 
     /// Queues FIN after all buffered stream data.
     pub fn finish(&mut self) -> Result<(), WriteError> {
-        self.check_stopped_or_closed()?;
-        if let (Some(proto), Some(stream_id)) = (&self.proto, self.stream_id) {
-            let mut proto = proto
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            proto.finish_stream(stream_id).map_err(map_write_error)?;
-            self.protocol_memory
-                .reconcile(proto.memory_stats().payload_bytes());
+        if let (Some(mut proto), Some(stream_id)) = (self.writable_protocol()?, self.stream_id) {
+            // FIN only marks the final offset. It retains no new payload.
+            let scheduled = proto
+                .finish_stream_and_schedule(stream_id)
+                .map_err(map_write_error)?;
             let events = proto.drain_qlog_events();
             drop(proto);
-            self.qlog.publish(events);
-            self.notify_runtime_activity();
+            self.context.qlog.publish(events);
+            if scheduled {
+                self.context.notify_runtime_activity();
+            }
         }
         self.finished = true;
         Ok(())
@@ -176,20 +102,17 @@ impl SendStream {
 
     /// Resets the stream with an application error code.
     pub fn reset(&mut self, _error_code: VarInt) -> Result<(), WriteError> {
-        self.check_stopped_or_closed()?;
-        if let (Some(proto), Some(stream_id)) = (&self.proto, self.stream_id) {
-            let mut proto = proto
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let (Some(mut proto), Some(stream_id)) = (self.writable_protocol()?, self.stream_id) {
             proto
                 .reset_stream(stream_id, _error_code)
                 .map_err(map_write_error)?;
-            self.protocol_memory
+            self.context
+                .protocol_memory
                 .reconcile(proto.memory_stats().payload_bytes());
             let events = proto.drain_qlog_events();
             drop(proto);
-            self.qlog.publish(events);
-            self.notify_runtime_activity();
+            self.context.qlog.publish(events);
+            self.context.notify_runtime_activity();
         }
         self.finished = true;
         Ok(())
@@ -205,23 +128,20 @@ impl SendStream {
         error_code: VarInt,
         reliable_size: VarInt,
     ) -> Result<(), WriteError> {
-        self.check_stopped_or_closed()?;
-        if let (Some(proto), Some(stream_id)) = (&self.proto, self.stream_id) {
-            let mut proto = proto
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let (Some(mut proto), Some(stream_id)) = (self.writable_protocol()?, self.stream_id) {
             if !proto.reset_stream_at_enabled() {
                 return Err(WriteError::ResetStreamAtUnsupported);
             }
             proto
                 .reset_stream_at(stream_id, error_code, reliable_size)
                 .map_err(map_write_error)?;
-            self.protocol_memory
+            self.context
+                .protocol_memory
                 .reconcile(proto.memory_stats().payload_bytes());
             let events = proto.drain_qlog_events();
             drop(proto);
-            self.qlog.publish(events);
-            self.notify_runtime_activity();
+            self.context.qlog.publish(events);
+            self.context.notify_runtime_activity();
         }
         self.finished = true;
         Ok(())
@@ -237,15 +157,13 @@ impl SendStream {
     /// higher-priority stream can delay lower-priority streams.
     pub fn set_priority(&mut self, priority: StreamPriority) {
         self.priority = priority;
-        if let (Some(proto), Some(stream_id)) = (&self.proto, self.stream_id) {
-            let mut proto = proto
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let (Some(proto), Some(stream_id)) = (&self.context.proto, self.stream_id) {
+            let mut proto = proto.lock();
             proto.set_stream_priority(stream_id, priority.0);
             let events = proto.drain_qlog_events();
             drop(proto);
-            self.qlog.publish(events);
-            self.notify_runtime_activity();
+            self.context.qlog.publish(events);
+            self.context.notify_runtime_activity();
         }
     }
 
@@ -254,9 +172,7 @@ impl SendStream {
         buf: &[u8],
         cx: &mut Context<'_>,
     ) -> Poll<Result<usize, WriteError>> {
-        if let Err(error) = self.check_stopped_or_closed() {
-            return Poll::Ready(Err(error));
-        }
+        let protocol = self.writable_protocol()?;
         if self.finished {
             return Poll::Ready(Err(map_write_error(quion_proto::CodecError::Transport(
                 quion_proto::transport_error::TransportErrorCode::StreamStateError,
@@ -265,109 +181,83 @@ impl SendStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if let (Some(proto), Some(stream_id)) = (&self.proto, self.stream_id) {
-            let mut proto = proto
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let available =
-                usize::try_from(proto.available_send_credit(stream_id)).unwrap_or(usize::MAX);
-            if available == 0 {
-                drop(proto);
-                if let Some(write_state) = &self.write_state {
-                    write_state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .register_writer(stream_id, cx.waker());
-                    // Flow-control updates run on the connection driver and
-                    // can arrive after the credit check but before the waker
-                    // is registered. Recheck after registration so that
-                    // transition cannot strand a blocked writer.
-                    let credit_available = self.proto.as_ref().is_some_and(|proto| {
-                        proto
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .available_send_credit(stream_id)
-                            != 0
-                    });
-                    if credit_available
-                        && let Some(waker) = write_state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .wake_writer(stream_id)
-                    {
+        let Some((mut proto, stream_id)) = protocol.zip(self.stream_id) else {
+            self.buffer.extend_from_slice(buf);
+            return Poll::Ready(Ok(buf.len()));
+        };
+        let available =
+            usize::try_from(proto.available_send_credit(stream_id)).unwrap_or(usize::MAX);
+        if available == 0 {
+            drop(proto);
+            if let Some(write_state) = &self.context.write_state {
+                write_state.lock().register_writer(stream_id, cx.waker());
+                // Flow-control updates run on the connection driver and
+                // can arrive after the credit check but before the waker
+                // is registered. Recheck after registration so that
+                // transition cannot strand a blocked writer.
+                let credit_available = self
+                    .context
+                    .proto
+                    .as_ref()
+                    .is_some_and(|proto| proto.lock().available_send_credit(stream_id) != 0);
+                if credit_available {
+                    let writer = write_state.lock().wake_writer(stream_id);
+                    if let Some(waker) = writer {
                         waker.wake();
                     }
                 }
-                if let Err(error) = self.check_stopped_or_closed() {
-                    return Poll::Ready(Err(error));
-                }
-                return Poll::Pending;
             }
-            let to_queue = available.min(buf.len());
-            let Some(memory_growth) = self.protocol_memory.try_reserve_growth(to_queue) else {
-                return Poll::Ready(Err(WriteError::EndpointMemoryLimitReached));
-            };
-            proto
-                .queue_stream_data(stream_id, &buf[..to_queue])
-                .map_err(map_write_error)?;
-            if !memory_growth.commit(proto.memory_stats().payload_bytes()) {
-                return Poll::Ready(Err(WriteError::EndpointMemoryLimitReached));
+            if let Err(error) = self.check_stopped_or_closed() {
+                return Poll::Ready(Err(error));
             }
-            let events = proto.drain_qlog_events();
-            drop(proto);
-            self.qlog.publish(events);
-            self.notify_runtime_activity();
-            return Poll::Ready(Ok(to_queue));
+            return Poll::Pending;
         }
-        self.buffer.extend_from_slice(buf);
-        Poll::Ready(Ok(buf.len()))
-    }
-
-    fn notify_runtime_activity(&self) {
-        #[cfg(all(
-            feature = "runtime-tokio",
-            any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
-        ))]
-        if let Some(notify) = self
-            .endpoint_runtime_notify
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .cloned()
-        {
-            notify.notify();
-        } else if let Some(notify) = &self.runtime_notify {
-            notify.notify_one();
+        let to_queue = available.min(buf.len());
+        let Some(memory_growth) = self.context.protocol_memory.try_reserve_growth(to_queue) else {
+            return Poll::Ready(Err(WriteError::EndpointMemoryLimitReached));
+        };
+        proto
+            .queue_stream_data(stream_id, &buf[..to_queue])
+            .map_err(map_write_error)?;
+        if !memory_growth.commit(proto.memory_stats().payload_bytes()) {
+            return Poll::Ready(Err(WriteError::EndpointMemoryLimitReached));
         }
+        let events = proto.drain_qlog_events();
+        drop(proto);
+        self.context.qlog.publish(events);
+        self.context.notify_runtime_activity();
+        Poll::Ready(Ok(to_queue))
     }
 
     fn check_stopped_or_closed(&self) -> Result<(), WriteError> {
-        if let (Some(stop_state), Some(stream_id)) = (&self.stop_state, self.stream_id)
-            && let Some(error_code) = stop_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .stopped_reason(stream_id)
+        self.writable_protocol().map(drop)
+    }
+
+    // Check STOP_SENDING and mutate the send buffer under one protocol lock.
+    fn writable_protocol(
+        &self,
+    ) -> Result<Option<parking_lot::MutexGuard<'_, quion_proto::connection::Connection>>, WriteError>
+    {
+        if let (Some(stop_state), Some(stream_id)) = (&self.context.stop_state, self.stream_id)
+            && let Some(error_code) = stop_state.lock().stopped_reason(stream_id)
         {
             return Err(WriteError::Stopped(error_code));
         }
-        if let (Some(proto), Some(id)) = (&self.proto, self.stream_id)
-            && let Some(code) = proto
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .stopped_stream_error(id)
+        let closed = self
+            .context
+            .closed_state
+            .as_ref()
+            .and_then(|state| state.error.get().cloned());
+        let protocol = self.context.proto.as_ref().map(|p| p.lock());
+        if let (Some(proto), Some(id)) = (&protocol, self.stream_id)
+            && let Some(code) = proto.stopped_stream_error(id)
         {
             return Err(WriteError::Stopped(code));
         }
-        if let Some(closed_state) = &self.closed_state
-            && let Some(error) = closed_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .error
-                .clone()
-        {
+        if let Some(error) = closed {
             return Err(WriteError::ConnectionLost(error));
         }
-        Ok(())
+        Ok(protocol)
     }
 }
 
@@ -431,7 +321,11 @@ impl Future for WriteAll<'_> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         while self.offset < self.buf.len() {
-            let chunk = &self.buf[self.offset..];
+            // Release the protocol lock between large copies. The driver can
+            // transmit earlier chunks while write_all queues the remainder.
+            const WRITE_BATCH: usize = 256 * 1024;
+            let remaining = &self.buf[self.offset..];
+            let chunk = &remaining[..remaining.len().min(WRITE_BATCH)];
             match self.stream.try_queue_data(chunk, cx) {
                 Poll::Ready(Ok(written)) => {
                     self.offset += written;
@@ -460,38 +354,33 @@ impl Future for Stopped<'_> {
             });
         }
         if let (Some(stop_state), Some(stream_id)) =
-            (&this.stream.stop_state, this.stream.stream_id)
+            (&this.stream.context.stop_state, this.stream.stream_id)
         {
-            let mut stop_state = stop_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut stop_state = stop_state.lock();
             if let Some(error_code) = stop_state.stopped_reason(stream_id) {
                 return Poll::Ready(Ok(Some(error_code)));
             }
             stop_state.register_waiter(stream_id, cx.waker());
             drop(stop_state);
-            if this.stream.proto.as_ref().is_some_and(|proto| {
-                proto
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .is_send_stream_finished(stream_id)
-            }) {
+            if this
+                .stream
+                .context
+                .proto
+                .as_ref()
+                .is_some_and(|proto| proto.lock().is_send_stream_finished(stream_id))
+            {
                 this.stream
+                    .context
                     .stop_state
                     .as_ref()
                     .expect("stop state was present")
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .remove_waiter(stream_id);
                 return Poll::Ready(Ok(None));
             }
         }
-        if let Some(closed_state) = &this.stream.closed_state
-            && let Some(error) = closed_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .error
-                .clone()
+        if let Some(closed_state) = &this.stream.context.closed_state
+            && let Some(error) = closed_state.error.get().cloned()
         {
             return Poll::Ready(Err(WriteError::ConnectionLost(error)));
         }

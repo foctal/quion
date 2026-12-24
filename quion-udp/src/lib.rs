@@ -22,7 +22,7 @@ use thiserror::Error;
 pub use batch::{BatchRecv, BatchSend};
 pub use ecn::{EcnCapabilities, EcnCodepoint};
 pub use recv::RecvMeta;
-pub use socket::UdpSocket;
+pub use socket::{PacketIo, UdpSocket};
 pub use transmit::Transmit;
 
 #[derive(Debug, Error)]
@@ -212,6 +212,68 @@ mod tests {
         assert!(sender.send(batch.iter().nth(1).unwrap()).is_err());
     }
 
+    #[cfg(all(windows, feature = "gso"))]
+    #[test]
+    fn windows_segmentation_is_per_message_and_preserves_the_tail() {
+        let sender = UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        if !sender.gso_supported() {
+            eprintln!("USO unavailable on this socket");
+            return;
+        }
+        let receiver = UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut packet = Transmit {
+            destination: receiver.local_addr().unwrap(),
+            source: None,
+            ecn: None,
+            contents: b"aaaabbbbcc".to_vec(),
+            segment_size: Some(0),
+            send_at: None,
+        };
+        assert!(sender.send(&packet).is_err());
+        packet.segment_size = Some(4);
+        assert_eq!(sender.send(&packet).unwrap(), 10);
+        packet.segment_size = None;
+        assert_eq!(sender.send(&packet).unwrap(), 10);
+        let mut batch = BatchSend::default();
+        for payload in [&b"1111"[..], b"2222", b"3333", b"44"] {
+            packet.contents = payload.to_vec();
+            batch.push(packet.clone());
+        }
+        assert_eq!(sender.send_batch(&batch).unwrap(), 4);
+        // Simulate another sender owning the scratch space. The original
+        // slices remain available for the non-blocking individual path.
+        let scratch = batch.send_scratch.lock().unwrap();
+        assert!(scratch.is_empty());
+        assert!(scratch.capacity() >= 12);
+        assert_eq!(sender.send_batch(&batch).unwrap(), 4);
+        drop(scratch);
+        let mut buffer = [0; 32];
+        for expected in [
+            &b"aaaa"[..],
+            b"bbbb",
+            b"cc",
+            b"aaaabbbbcc",
+            b"1111",
+            b"2222",
+            b"3333",
+            b"44",
+            b"1111",
+            b"2222",
+            b"3333",
+            b"44",
+        ] {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if let Some(meta) = receiver.recv(&mut buffer).unwrap() {
+                    assert_eq!(&buffer[..meta.len], expected);
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        }
+    }
+
     #[cfg(all(target_os = "linux", feature = "gso", feature = "gro"))]
     #[test]
     fn linux_gso_send_and_gro_receive_roundtrip_segments() {
@@ -231,7 +293,17 @@ mod tests {
 
         let mut recv = BatchRecv::default();
         for _ in 0..100 {
-            if receiver.recv_batch(&mut recv, 8, 4).unwrap() == 3 {
+            // Request four kernel messages. One GRO message holding three
+            // datagrams occupies only a quarter of those slots.
+            recv.record_receive_batch(2, 2);
+            if receiver.recv_batch(&mut recv, 8, 4).unwrap() != 0 {
+                if recv
+                    .iter()
+                    .next()
+                    .is_some_and(|(_, meta)| meta.segment_size == Some(4))
+                {
+                    assert_eq!(recv.adaptive_receive_capacity(8), 2);
+                }
                 break;
             }
             std::thread::yield_now();
@@ -241,6 +313,39 @@ mod tests {
         assert_eq!(
             recv.iter().map(|(bytes, _)| bytes).collect::<Vec<_>>(),
             vec![&b"aaaa"[..], &b"bbbb"[..], &b"cccc"[..]]
+        );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "gso", feature = "gro"))]
+    #[test]
+    fn single_receive_slot_limits_each_segment_and_keeps_the_short_tail() {
+        let sender = UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut batch = BatchRecv::default();
+        assert_eq!(receiver.recv_batch(&mut batch, 1, 3).unwrap(), 0);
+        let packet = Transmit {
+            destination: receiver.local_addr().unwrap(),
+            source: None,
+            ecn: None,
+            contents: b"aaaabbbbcc".to_vec(),
+            segment_size: Some(4),
+            send_at: None,
+        };
+        sender.send(&packet).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while batch.len() < 3 {
+            receiver.recv_batch(&mut batch, 1, 3).unwrap();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            batch.iter().map(|(data, _)| data).collect::<Vec<_>>(),
+            vec![&b"aaa"[..], &b"bbb"[..], &b"cc"[..]]
+        );
+        assert!(
+            batch
+                .iter()
+                .all(|(_, meta)| meta.remote == sender.local_addr().unwrap())
         );
     }
 
