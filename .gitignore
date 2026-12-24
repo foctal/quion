@@ -16,6 +16,16 @@ debug/
 /quion-echo-cert.pem
 /quion-echo-key.pem
 
+# Python tooling
+__pycache__/
+*.pyc
+
+# Benchmark outputs from the extended validation workflow
+/compare-quinn.jsonl
+/congestion.txt
+/hot-paths.txt
+/udp.txt
+
 # Diagnostic output
 *.qlog
 *.dhat-heap.json
