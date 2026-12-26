@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1 (quion-udp only)
+
+- Keep shared Windows UDP sockets running when a peer goes away and
+  Winsock receives an ICMP port or network unreachable notification.
+
+Projects using Quion 0.4.0 can apply this fix with
+`cargo update -p quion-udp --precise 0.4.1` and a rebuild.
+
 ## 0.4.0
 
 - Add `PacketIo`, `Endpoint::client_from_io`, and `Endpoint::server_from_io`

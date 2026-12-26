@@ -46,6 +46,8 @@ impl UdpSocket {
     }
 
     /// Adopts a bound, unconnected UDP socket and sets it to nonblocking mode.
+    /// On Windows, ICMP reset notifications for previous datagrams are
+    /// disabled on the socket, including its duplicates.
     /// Relinquish all other readers before transferring ownership.
     pub fn from_std(inner: StdUdpSocket) -> Result<Self> {
         let local_addr = inner.local_addr()?;
@@ -68,6 +70,8 @@ impl UdpSocket {
             Err(error) => return Err(error.into()),
         }
         inner.set_nonblocking(true)?;
+        #[cfg(windows)]
+        cmsg::disable_udp_resets(&inner)?;
         let capabilities = cmsg::configure(&inner);
         Ok(Self {
             inner: Backend::Native(inner),

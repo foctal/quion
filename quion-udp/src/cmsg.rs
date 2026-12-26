@@ -845,7 +845,7 @@ pub(crate) use platform::send_batch;
 pub(crate) use platform::{configure, recv, send};
 
 #[cfg(windows)]
-pub(crate) use windows::{configure, recv, recv_batch, send, send_batch};
+pub(crate) use windows::{configure, disable_udp_resets, recv, recv_batch, send, send_batch};
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
 pub(crate) fn configure(_socket: &UdpSocket) -> Capabilities {

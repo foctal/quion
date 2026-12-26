@@ -24,6 +24,37 @@ const MAX_SEND_SEGMENTS: usize = 16;
 
 type ReceiveMessageFn = WinSock::LPFN_WSARECVMSG;
 
+/// Winsock can deliver an ICMP error from an earlier send to the next
+/// receiver, without identifying which peer triggered it. QUIC endpoints
+/// share one unconnected socket across peers and handle loss per path.
+pub(crate) fn disable_udp_resets(socket: &UdpSocket) -> io::Result<()> {
+    let disabled: i32 = 0;
+    for control in [WinSock::SIO_UDP_CONNRESET, WinSock::SIO_UDP_NETRESET] {
+        let mut returned = 0;
+        // SAFETY: The socket borrow keeps the handle valid. Each input is
+        // a Win32 BOOL with its exact byte size. Both controls have no output
+        // buffer. The returned byte count is writable and the null overlapped
+        // pointer and absent callback make this a synchronous call.
+        let result = unsafe {
+            WinSock::WSAIoctl(
+                socket.as_raw_socket() as WinSock::SOCKET,
+                control,
+                ptr::from_ref(&disabled).cast(),
+                mem::size_of_val(&disabled) as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+                None,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn configure(socket: &UdpSocket) -> Capabilities {
     let receive_message = receive_message_function(socket);
     if receive_message.is_none() {

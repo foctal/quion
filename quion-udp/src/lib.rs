@@ -47,6 +47,32 @@ mod tests {
         assert_eq!(EcnCodepoint::from_bits(0), None);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn departed_peer_does_not_interrupt_other_udp_peers() {
+        let bind = || std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let other = bind();
+        let socket = UdpSocket::from_std(bind()).unwrap();
+        let local = socket.local_addr().unwrap();
+        let sender = socket.try_clone_std().unwrap();
+        let departed = bind().local_addr().unwrap();
+        sender.send_to(b"late", departed).unwrap();
+
+        // Allow the loopback stack to report the unreachable destination.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        other.send_to(b"live", local).unwrap();
+        let mut buf = [0; 64];
+        for _ in 0..100 {
+            if let Some(meta) = socket.recv(&mut buf).unwrap() {
+                assert_eq!(meta.remote, other.local_addr().unwrap());
+                assert_eq!(&buf[..meta.len], b"live");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("missing datagram from the live peer");
+    }
+
     #[test]
     fn batch_send_and_recv_over_loopback() {
         let a = UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
