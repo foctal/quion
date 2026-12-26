@@ -1372,20 +1372,32 @@ impl Endpoint {
             self.refill_receive_batch_from_routed_pool(batch, count);
             self.socket.recv_batch(batch, count, size)
         };
-        let Some(socket) = socket else {
-            return receive();
+        let result = if let Some(socket) = socket {
+            // Clear only the readiness generation observed before the syscall.
+            // A concurrent arrival remains visible on the next poll.
+            match socket.try_io(tokio::io::Interest::READABLE, || match receive() {
+                Ok(0) => Err(std::io::ErrorKind::WouldBlock.into()),
+                Ok(count) => Ok(count),
+                Err(quion_udp::UdpError::Io(e)) => Err(e),
+            }) {
+                Ok(count) => Ok(count),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(0),
+                Err(e) => Err(e.into()),
+            }
+        } else {
+            receive()
         };
-        // Clear only the readiness generation observed before the syscall.
-        // A concurrent arrival remains visible on the next poll.
-        match socket.try_io(tokio::io::Interest::READABLE, || match receive() {
-            Ok(0) => Err(std::io::ErrorKind::WouldBlock.into()),
-            Ok(count) => Ok(count),
-            Err(quion_udp::UdpError::Io(e)) => Err(e),
-        }) {
-            Ok(count) => Ok(count),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(0),
-            Err(e) => Err(e.into()),
+        // Winsock discarded one oversized datagram. Handle this outside
+        // try_io so Tokio keeps readiness for any packets still queued.
+        // A dispatcher error, even with this OS code, remains terminal.
+        #[cfg(windows)]
+        if let Err(quion_udp::UdpError::Io(e)) = &result
+            && e.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE)
+            && self.socket.packet_io().is_none()
+        {
+            return Ok(0);
         }
+        result
     }
 
     #[cfg(all(
@@ -4163,7 +4175,7 @@ impl Endpoint {
                 pending
                     .transmit
                     .send_at
-                    .unwrap_or(now + web_time::Duration::from_millis(1)),
+                    .unwrap_or_else(|| now + web_time::Duration::from_millis(1)),
             );
         }
 
@@ -11604,7 +11616,7 @@ mod tests {
 
         assert_eq!(progress.received_packets, 1);
         assert!(progress.dropped_packets >= 1);
-        let mut incoming = Box::pin(server.accept());
+        let mut incoming = pin!(server.accept());
         let waker = Arc::new(TestWaker {
             wake_count: Arc::new(AtomicUsize::new(0)),
         })
@@ -14717,6 +14729,53 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[cfg(all(
+        windows,
+        feature = "runtime-tokio",
+        any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+    ))]
+    #[tokio::test]
+    async fn windows_short_receive_preserves_progress_and_queued_readiness() {
+        let endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let socket = endpoint.runtime_udp_socket().unwrap();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut batch = quion_udp::BatchRecv::default();
+        // Cover a short buffer on the first read and after a successful read
+        // in an adaptive batch. No further sends should be needed to wake it.
+        for bytes in [
+            b"too long".as_slice(),
+            b"one",
+            b"two",
+            b"abc",
+            b"too long",
+            b"end",
+        ] {
+            sender.send_to(bytes, endpoint.local_addr()).unwrap();
+        }
+        for expected in [b"one", b"two", b"abc", b"end"] {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while batch.is_empty() {
+                    socket.readable().await.unwrap();
+                    let count = endpoint
+                        .receive_runtime_batch(Some(&socket), &mut batch, 8, 3)
+                        .unwrap();
+                    assert_eq!(count, batch.len());
+                }
+            })
+            .await
+            .expect("receive lost readiness");
+            let (bytes, meta) = batch.pop_front().unwrap();
+            assert_eq!(&bytes[..meta.len], expected);
+        }
+        assert!(batch.is_empty());
+        assert_eq!(
+            endpoint
+                .receive_runtime_batch(Some(&socket), &mut batch, 8, 3)
+                .unwrap(),
+            0
+        );
     }
 
     #[cfg(windows)]

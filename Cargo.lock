@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "quion"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "dhat",
@@ -959,11 +959,12 @@ dependencies = [
  "tokio",
  "tracing",
  "web-time",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "quion-fuzz"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "libfuzzer-sys",
  "quion-proto",
@@ -974,11 +975,11 @@ dependencies = [
 
 [[package]]
 name = "quion-h3"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "quion-proto"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",

@@ -4619,6 +4619,7 @@ mod tests {
     use super::*;
     use std::{
         future::Future,
+        pin::pin,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -4988,7 +4989,7 @@ mod tests {
             state => panic!("expected reset-only stream to be accepted, got {state:?}"),
         };
         assert!(matches!(
-            Box::pin(recv.read_chunk(1024, true)).as_mut().poll(&mut cx),
+            pin!(recv.read_chunk(1024, true)).poll(&mut cx),
             Poll::Ready(Err(crate::error::ReadError::Reset(code))) if code == VarInt::from_u32(42)
         ));
     }
@@ -5018,7 +5019,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(Pin::new(&mut accept).poll(&mut cx), Poll::Pending));
-        let mut read = Box::pin(recv.read_chunk(1024, true));
+        let mut read = pin!(recv.read_chunk(1024, true));
         assert!(matches!(
             read.as_mut().poll(&mut cx),
             Poll::Ready(Ok(Some(chunk))) if chunk.bytes.as_ref() == b"response"
@@ -5092,7 +5093,7 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
             "127.0.0.1:1".parse().unwrap(),
         );
-        let mut closed = Box::pin(connection.closed());
+        let mut closed = pin!(connection.closed());
         let wake_count = Arc::new(AtomicUsize::new(0));
         let waker = counting_waker(wake_count.clone());
         let mut cx = Context::from_waker(&waker);
@@ -5182,7 +5183,7 @@ mod tests {
 
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
-        let mut closed = Box::pin(connection.closed());
+        let mut closed = pin!(connection.closed());
         assert!(matches!(
             closed.as_mut().poll(&mut cx),
             Poll::Ready(ConnectionError::LocallyClosed)
@@ -5205,7 +5206,7 @@ mod tests {
 
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
-        let mut closed = Box::pin(connection.closed());
+        let mut closed = pin!(connection.closed());
         let expected = ConnectionError::ApplicationClosed {
             code: VarInt::from_u32(42),
             reason: "done".to_string(),
@@ -5235,7 +5236,7 @@ mod tests {
 
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
-        let mut closed = Box::pin(connection.closed());
+        let mut closed = pin!(connection.closed());
         assert!(matches!(
             closed.as_mut().poll(&mut cx),
             Poll::Ready(ConnectionError::TransportError(
@@ -5268,7 +5269,7 @@ mod tests {
         ));
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
-        let mut read_datagram = Box::pin(connection.read_datagram());
+        let mut read_datagram = pin!(connection.read_datagram());
         assert!(matches!(
             read_datagram.as_mut().poll(&mut cx),
             Poll::Ready(Err(ConnectionError::LocallyClosed))
@@ -5378,12 +5379,12 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
 
         assert!(matches!(
-            Box::pin(send.write_all(b"1234")).as_mut().poll(&mut cx),
+            pin!(send.write_all(b"1234")).poll(&mut cx),
             Poll::Ready(Ok(()))
         ));
         assert_eq!(budget.used_bytes(), 4);
         assert!(matches!(
-            Box::pin(send.write(b"5")).as_mut().poll(&mut cx),
+            pin!(send.write(b"5")).poll(&mut cx),
             Poll::Ready(Err(crate::error::WriteError::EndpointMemoryLimitReached))
         ));
     }
@@ -5489,7 +5490,7 @@ mod tests {
         negotiate_test_datagrams(&connection);
         let waker = counting_waker(wake_count.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut read_datagram = Box::pin(connection.read_datagram());
+        let mut read_datagram = pin!(connection.read_datagram());
 
         assert!(matches!(
             read_datagram.as_mut().poll(&mut cx),
@@ -5528,7 +5529,7 @@ mod tests {
         let wake_count = Arc::new(AtomicUsize::new(0));
         let waker = counting_waker(wake_count.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut read = Box::pin(recv.read_to_end(1024));
+        let mut read = pin!(recv.read_to_end(1024));
 
         assert!(matches!(read.as_mut().poll(&mut cx), Poll::Pending));
         connection
@@ -5579,34 +5580,35 @@ mod tests {
         let wake_count = Arc::new(AtomicUsize::new(0));
         let waker = counting_waker(wake_count.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut stopped = Box::pin(send.stopped());
+        {
+            let mut stopped = pin!(send.stopped());
 
-        assert!(matches!(stopped.as_mut().poll(&mut cx), Poll::Pending));
-        connection
-            .recv_test_frame_payload(
-                &quion_proto::frame::Frame::StopSending {
-                    stream_id: VarInt::ZERO,
-                    error_code: VarInt::from_u32(42),
+            assert!(matches!(stopped.as_mut().poll(&mut cx), Poll::Pending));
+            connection
+                .recv_test_frame_payload(
+                    &quion_proto::frame::Frame::StopSending {
+                        stream_id: VarInt::ZERO,
+                        error_code: VarInt::from_u32(42),
+                    }
+                    .encode(),
+                )
+                .unwrap();
+
+            for _ in 0..10 {
+                if wake_count.load(Ordering::SeqCst) > 0 {
+                    break;
                 }
-                .encode(),
-            )
-            .unwrap();
-
-        for _ in 0..10 {
-            if wake_count.load(Ordering::SeqCst) > 0 {
-                break;
+                thread::sleep(Duration::from_millis(1));
             }
-            thread::sleep(Duration::from_millis(1));
-        }
 
-        assert!(wake_count.load(Ordering::SeqCst) > 0);
+            assert!(wake_count.load(Ordering::SeqCst) > 0);
+            assert!(matches!(
+                stopped.as_mut().poll(&mut cx),
+                Poll::Ready(Ok(Some(code))) if code == VarInt::from_u32(42)
+            ));
+        }
         assert!(matches!(
-            stopped.as_mut().poll(&mut cx),
-            Poll::Ready(Ok(Some(code))) if code == VarInt::from_u32(42)
-        ));
-        drop(stopped);
-        assert!(matches!(
-            Box::pin(send.write_all(b"after-stop")).as_mut().poll(&mut cx),
+            pin!(send.write_all(b"after-stop")).poll(&mut cx),
             Poll::Ready(Err(crate::error::WriteError::Stopped(code))) if code == VarInt::from_u32(42)
         ));
         let transmit = connection
@@ -5643,9 +5645,10 @@ mod tests {
         let wake_count = Arc::new(AtomicUsize::new(0));
         let waker = counting_waker(wake_count.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut write = Box::pin(send.write_all(b"done"));
-        assert!(matches!(write.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
-        drop(write);
+        assert!(matches!(
+            pin!(send.write_all(b"done")).poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
         send.finish().unwrap();
 
         let transmit = connection
@@ -5660,7 +5663,7 @@ mod tests {
             quion_proto::frame::Frame::Stream { fin: true, .. }
         ));
 
-        let mut stopped = Box::pin(send.stopped());
+        let mut stopped = pin!(send.stopped());
         assert!(matches!(stopped.as_mut().poll(&mut cx), Poll::Pending));
         connection
             .recv_test_frame_payload(
@@ -5692,7 +5695,7 @@ mod tests {
         let wake_count = Arc::new(AtomicUsize::new(0));
         let waker = counting_waker(wake_count.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut write = Box::pin(send.write_all(b"hello"));
+        let mut write = pin!(send.write_all(b"hello"));
 
         assert!(matches!(write.as_mut().poll(&mut cx), Poll::Pending));
         connection
@@ -5743,7 +5746,7 @@ mod tests {
             .unwrap();
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
-        let mut write = Box::pin(send.write(b"12345"));
+        let mut write = pin!(send.write(b"12345"));
 
         assert!(matches!(
             write.as_mut().poll(&mut cx),
@@ -6155,11 +6158,8 @@ mod tests {
         let (mut send, _) = connection.open_bi().into_inner().unwrap();
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
-        assert_eq!(
-            Box::pin(send.write(&[])).as_mut().poll(&mut cx),
-            Poll::Ready(Ok(0))
-        );
-        let mut write = Box::pin(send.write(b"hello world"));
+        assert_eq!(pin!(send.write(&[])).poll(&mut cx), Poll::Ready(Ok(0)));
+        let mut write = pin!(send.write(b"hello world"));
 
         assert!(matches!(write.as_mut().poll(&mut cx), Poll::Pending));
         connection
@@ -6218,7 +6218,7 @@ mod tests {
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
         assert!(matches!(
-            Box::pin(send.write_all(b"ping")).as_mut().poll(&mut cx),
+            pin!(send.write_all(b"ping")).poll(&mut cx),
             Poll::Ready(Ok(()))
         ));
         let _ = connection
@@ -6293,7 +6293,7 @@ mod tests {
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
         assert!(matches!(
-            Box::pin(send.write_all(b"ping")).as_mut().poll(&mut cx),
+            pin!(send.write_all(b"ping")).poll(&mut cx),
             Poll::Ready(Ok(()))
         ));
 
@@ -6329,7 +6329,7 @@ mod tests {
         let old_waker = counting_waker(old.clone());
         let next_waker = counting_waker(task.clone());
         {
-            let mut read = std::pin::pin!(recv.read_to_end(32));
+            let mut read = pin!(recv.read_to_end(32));
             assert!(
                 read.as_mut()
                     .poll(&mut Context::from_waker(&old_waker))
@@ -6337,7 +6337,7 @@ mod tests {
             );
         }
         let mut cx = Context::from_waker(&next_waker);
-        let mut size = std::pin::pin!(recv.received_final_size());
+        let mut size = pin!(recv.received_final_size());
         assert!(size.as_mut().poll(&mut cx).is_pending());
         conn.recv_test_frame_payload(
             &quion_proto::frame::Frame::ResetStream {
@@ -6362,7 +6362,7 @@ mod tests {
         let (_, mut recv) = connection.open_bi().into_inner().unwrap();
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
-        let mut read = Box::pin(recv.read_to_end(1024));
+        let mut read = pin!(recv.read_to_end(1024));
 
         assert!(matches!(read.as_mut().poll(&mut cx), Poll::Pending));
         connection
@@ -6392,7 +6392,7 @@ mod tests {
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
         recv.stop(VarInt::from_u32(11)).unwrap();
-        let mut read = Box::pin(recv.read_to_end(1024));
+        let mut read = pin!(recv.read_to_end(1024));
 
         assert!(matches!(read.as_mut().poll(&mut cx), Poll::Pending));
         connection
@@ -6422,7 +6422,7 @@ mod tests {
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
         let mut buf = [0u8; 8];
-        let mut read = Box::pin(recv.read_exact(&mut buf));
+        let mut read = pin!(recv.read_exact(&mut buf));
 
         assert!(matches!(read.as_mut().poll(&mut cx), Poll::Pending));
         connection
@@ -6453,7 +6453,7 @@ mod tests {
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
         let mut buf = [];
-        let mut read = Box::pin(recv.read(&mut buf));
+        let mut read = pin!(recv.read(&mut buf));
 
         assert!(matches!(
             read.as_mut().poll(&mut cx),
@@ -6470,7 +6470,7 @@ mod tests {
         let (_, mut recv) = connection.open_bi().into_inner().unwrap();
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
-        let mut read = Box::pin(recv.read_to_end(16));
+        let mut read = pin!(recv.read_to_end(16));
 
         assert!(matches!(read.as_mut().poll(&mut cx), Poll::Pending));
         connection
@@ -6512,7 +6512,7 @@ mod tests {
         let (_, mut recv) = connection.open_bi().into_inner().unwrap();
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
-        let mut read = Box::pin(recv.read_to_end(usize::MAX));
+        let mut read = pin!(recv.read_to_end(usize::MAX));
 
         assert!(matches!(read.as_mut().poll(&mut cx), Poll::Pending));
         connection
@@ -6542,7 +6542,7 @@ mod tests {
         let (_, mut recv) = connection.open_bi().into_inner().unwrap();
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
-        let mut read = Box::pin(recv.read_to_end(4));
+        let mut read = pin!(recv.read_to_end(4));
 
         assert!(matches!(read.as_mut().poll(&mut cx), Poll::Pending));
         connection
@@ -6584,7 +6584,7 @@ mod tests {
         let (_, mut recv) = connection.open_bi().into_inner().unwrap();
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
-        let mut read = Box::pin(recv.read_to_end(4));
+        let mut read = pin!(recv.read_to_end(4));
 
         assert!(matches!(read.as_mut().poll(&mut cx), Poll::Pending));
         connection
@@ -6626,7 +6626,7 @@ mod tests {
             )
             .unwrap();
 
-        let mut read = Box::pin(recv.read_chunk(16, false));
+        let mut read = pin!(recv.read_chunk(16, false));
         let chunk = match read.as_mut().poll(&mut cx) {
             Poll::Ready(Ok(Some(chunk))) => chunk,
             other => panic!("unexpected poll state: {other:?}"),
@@ -6658,14 +6658,12 @@ mod tests {
             )
             .unwrap();
 
-        let mut unordered = Box::pin(recv.read_chunk(16, false));
         assert!(matches!(
-            unordered.as_mut().poll(&mut cx),
+            pin!(recv.read_chunk(16, false)).poll(&mut cx),
             Poll::Ready(Ok(Some(_)))
         ));
-        drop(unordered);
         let mut buf = [0u8; 5];
-        let mut ordered = Box::pin(recv.read(&mut buf));
+        let mut ordered = pin!(recv.read(&mut buf));
         assert!(matches!(
             ordered.as_mut().poll(&mut cx),
             Poll::Ready(Err(crate::error::ReadError::IllegalOrderedState))
@@ -6690,7 +6688,7 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
 
         assert!(matches!(
-            Box::pin(send.write_all(b"hello")).as_mut().poll(&mut cx),
+            pin!(send.write_all(b"hello")).poll(&mut cx),
             Poll::Ready(Ok(()))
         ));
         send.reset(VarInt::from_u32(7)).unwrap();
@@ -6763,7 +6761,7 @@ mod tests {
 
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
-        let mut closed = Box::pin(connection.closed());
+        let mut closed = pin!(connection.closed());
         assert!(matches!(
             closed.as_mut().poll(&mut cx),
             Poll::Ready(ConnectionError::LocallyClosed)
@@ -7645,7 +7643,7 @@ mod tests {
 
         let waker = counting_waker(Arc::new(AtomicUsize::new(0)));
         let mut cx = Context::from_waker(&waker);
-        let mut closed = Box::pin(connection.closed());
+        let mut closed = pin!(connection.closed());
         assert!(matches!(
             closed.as_mut().poll(&mut cx),
             Poll::Ready(ConnectionError::TimedOut)
@@ -7848,7 +7846,7 @@ mod tests {
         let bidi_wake_count = Arc::new(AtomicUsize::new(0));
         let bidi_waker = counting_waker(bidi_wake_count.clone());
         let mut bidi_context = Context::from_waker(&bidi_waker);
-        let mut open_bi = Box::pin(connection.open_bi());
+        let mut open_bi = pin!(connection.open_bi());
         assert!(matches!(
             open_bi.as_mut().poll(&mut bidi_context),
             Poll::Pending
@@ -7869,7 +7867,7 @@ mod tests {
         let uni_wake_count = Arc::new(AtomicUsize::new(0));
         let uni_waker = counting_waker(uni_wake_count.clone());
         let mut uni_context = Context::from_waker(&uni_waker);
-        let mut open_uni = Box::pin(connection.open_uni());
+        let mut open_uni = pin!(connection.open_uni());
         assert!(matches!(
             open_uni.as_mut().poll(&mut uni_context),
             Poll::Pending
@@ -7897,7 +7895,7 @@ mod tests {
         let wake_count = Arc::new(AtomicUsize::new(0));
         let waker = counting_waker(wake_count.clone());
         let mut context = Context::from_waker(&waker);
-        let mut open = Box::pin(connection.open_bi());
+        let mut open = pin!(connection.open_bi());
 
         assert!(matches!(open.as_mut().poll(&mut context), Poll::Pending));
         connection.close(VarInt::ZERO, b"done");

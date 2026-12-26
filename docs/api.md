@@ -33,6 +33,12 @@ outstanding connections. Native socket tuning, ECN, interface discovery,
 GSO and GRO are unavailable on an external path. See the
 [in-memory endpoint test](../quion/tests/packet_io.rs) for both roles.
 
+On Windows, Quion disables ICMP reset notifications on native UDP sockets
+so that one departed peer cannot interrupt the others. This setting also
+applies to duplicates of an adopted socket. The Tokio endpoint discards a
+datagram that exceeds its receive buffer and continues with the next one.
+Keep the receive buffer large enough for the configured path MTU.
+
 On Windows the `gso` feature enables per-message UDP segmentation when
 the native socket supports it. The batch sender can combine up to 16
 equal-length datagrams with matching addresses, ECN and pacing metadata.

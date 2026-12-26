@@ -44,7 +44,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p quion-udp --all-features
-      - run: cargo test -p quion --test loopback --test production_regressions
+      - run: cargo test -p quion --test loopback --test production_regressions --test packet_io
+      - if: runner.os == 'Windows'
+        run: cargo test -p quion --lib endpoint::tests::windows_
 
   feature-matrix:
     name: Feature matrix (${{ matrix.profile }})

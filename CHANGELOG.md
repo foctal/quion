@@ -1,12 +1,16 @@
 # Changelog
 
-## 0.4.1 (quion-udp only)
+## 0.4.1
 
 - Keep shared Windows UDP sockets running when a peer goes away and
   Winsock receives an ICMP port or network unreachable notification.
-
-Projects using Quion 0.4.0 can apply this fix with
-`cargo update -p quion-udp --precise 0.4.1` and a rebuild.
+- Keep Windows endpoint receive loops running after an oversized UDP
+  datagram. Preserve complete packets in the same batch and retain
+  readiness for queued packets. External dispatcher errors remain terminal.
+- Avoid computing a fallback pacing deadline when a transmit already
+  has a scheduled send time.
+- Update tests for Rust 1.101 and isolate fuzzing dependencies behind
+  the `fuzzing` feature.
 
 ## 0.4.0
 

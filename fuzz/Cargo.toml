@@ -10,14 +10,14 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = { version = "0.4", optional = true }
-quion-proto = { path = "../quion-proto", version = "0.4.0", features = ["arbitrary", "rustls-ring"] }
-web-time.workspace = true
+quion-proto = { path = "../quion-proto", version = "0.4.1", optional = true, features = ["arbitrary", "rustls-ring"] }
+web-time = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true, features = ["ring"] }
 rcgen = { workspace = true, optional = true }
 
 [features]
 default = []
-fuzzing = ["dep:libfuzzer-sys", "dep:rustls", "dep:rcgen"]
+fuzzing = ["dep:libfuzzer-sys", "dep:quion-proto", "dep:web-time", "dep:rustls", "dep:rcgen"]
 
 [[bin]]
 name = "endpoint_sequence"
