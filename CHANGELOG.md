@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Keep shared Windows UDP sockets running when a peer goes away and
+  Winsock receives an ICMP port or network unreachable notification.
+
 ## 0.4.0
 
 - Add `PacketIo`, `Endpoint::client_from_io`, and `Endpoint::server_from_io`
