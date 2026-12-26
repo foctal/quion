@@ -37,6 +37,13 @@ impl PacketIo for Path {
     fn try_recv(&self) -> io::Result<Option<(Vec<u8>, SocketAddr)>> {
         let mut q = self.incoming.lock().unwrap();
         if q.closed {
+            // The dispatcher owns error classification. A code that is
+            // recoverable on a native socket must still terminate this path.
+            #[cfg(windows)]
+            return Err(io::Error::from_raw_os_error(
+                windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE,
+            ));
+            #[cfg(not(windows))]
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         Ok(q.packets.pop_front().map(|bytes| (bytes, self.peer)))

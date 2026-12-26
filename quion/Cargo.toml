@@ -33,8 +33,8 @@ wasm = []
 [dependencies]
 parking_lot = "0.12"
 event-listener = "5"
-quion-proto = { path = "../quion-proto", version = "0.4.0", default-features = false }
-quion-udp = { path = "../quion-udp", version = "0.4.0", default-features = false }
+quion-proto = { path = "../quion-proto", version = "0.4.1", default-features = false }
+quion-udp = { path = "../quion-udp", version = "0.4.1", default-features = false }
 rand.workspace = true
 hmac.workspace = true
 sha2.workspace = true
@@ -47,6 +47,9 @@ tokio = { workspace = true, optional = true }
 web-time.workspace = true
 bytes.workspace = true
 smallvec.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 tempfile = "3"

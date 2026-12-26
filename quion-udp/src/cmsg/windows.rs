@@ -182,11 +182,20 @@ pub(crate) fn recv_batch(
     let mut datagrams = 0;
     for _ in 0..max_datagrams {
         let mut buffer = batch.take_buffer(buffer_size);
-        match recv(socket, receive_message, bound_local, &mut buffer)? {
-            Some(meta) => datagrams += batch.push_received(buffer, meta),
-            None => {
+        match recv(socket, receive_message, bound_local, &mut buffer) {
+            Ok(Some(meta)) => datagrams += batch.push_received(buffer, meta),
+            Ok(None) => {
                 batch.recycle_buffer(buffer);
                 break;
+            }
+            Err(error) => {
+                batch.recycle_buffer(buffer);
+                // A short buffer consumes just this datagram. Preserve the
+                // preceding complete messages, never the truncated payload.
+                if datagrams > 0 && error.raw_os_error() == Some(WinSock::WSAEMSGSIZE) {
+                    break;
+                }
+                return Err(error);
             }
         }
     }
