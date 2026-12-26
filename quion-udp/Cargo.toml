@@ -1,7 +1,8 @@
 [package]
 name = "quion-udp"
 description = "UDP socket support for quion."
-version.workspace = true
+# Resume workspace version inheritance at the next coordinated release.
+version = "0.4.1"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
